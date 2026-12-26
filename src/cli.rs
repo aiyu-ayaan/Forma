@@ -154,6 +154,42 @@ fn start(mut s: Start) -> Result<()> {
     Ok(())
 }
 
+/// Puts `forma` on the PATH when the app starts, so the command is there without a further step.
+/// shortcut: Linux only, the Windows installer has to do this there.
+#[cfg(unix)]
+pub fn install() -> Result<()> {
+    // A second setup, for example a test, must not take over the command.
+    if std::env::var_os("FORMA_CONFIG_DIR").is_some() {
+        return Ok(());
+    }
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let installed = std::env::split_paths(&paths).any(|d| d.join("forma").is_file());
+    let base = directories::BaseDirs::new().context("No home folder found")?;
+    match base.executable_dir().filter(|_| !installed) {
+        Some(dir) => link(dir, &std::env::current_exe()?),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install() -> Result<()> {
+    Ok(())
+}
+
+/// Links `forma` in `dir` to the program. Replaces only a link that leads nowhere, never a file.
+#[cfg(unix)]
+fn link(dir: &std::path::Path, exe: &std::path::Path) -> Result<()> {
+    let link = dir.join("forma");
+    if link.exists() {
+        return Ok(());
+    }
+    if link.is_symlink() {
+        std::fs::remove_file(&link)?;
+    }
+    std::fs::create_dir_all(dir)?;
+    std::os::unix::fs::symlink(exe, &link).with_context(|| format!("Cannot create {}", link.display()))
+}
+
 pub fn wait_until_gone(running: &Running) {
     while running.alive() {
         std::thread::sleep(Duration::from_millis(250));
@@ -282,6 +318,26 @@ mod tests {
             let expected = Start { engine: expected.engine.clone(), name: "one".into(), ..expected };
             assert_eq!(read(&format!("{line} -qemu -avd @x")).unwrap(), Command::Start(expected));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installs_the_command_without_replacing_a_file() {
+        let root = std::env::temp_dir().join(format!("forma-link-{}", std::process::id()));
+        let (dir, exe) = (root.join("bin"), root.join("program"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&exe, "new").unwrap();
+        link(&dir, &exe).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("forma")).unwrap(), "new");
+        std::fs::remove_file(dir.join("forma")).unwrap();
+        std::os::unix::fs::symlink(root.join("moved"), dir.join("forma")).unwrap();
+        link(&dir, &exe).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("forma")).unwrap(), "new", "a dead link is replaced");
+        std::fs::remove_file(dir.join("forma")).unwrap();
+        std::fs::write(dir.join("forma"), "foreign").unwrap();
+        link(&dir, &exe).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("forma")).unwrap(), "foreign");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

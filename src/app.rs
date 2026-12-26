@@ -1,6 +1,7 @@
 //! The Forma window. Disk and network work runs on other threads, so the window always answers.
 
 use crate::catalog::{Catalog, Package};
+use crate::cli;
 use crate::download::{self, Job, Jobs, Phase, human};
 use crate::engine::{self, Running};
 use crate::store::{Device, Store};
@@ -67,13 +68,16 @@ pub struct App {
 
 pub fn run() -> Result<()> {
     let store = Store::open()?;
+    if let Err(e) = cli::install() {
+        eprintln!("The forma command could not be installed: {e:#}");
+    }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/kit/icon-192.png"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Forma")
             .with_app_id("forma")
-            .with_inner_size([1080.0, 760.0])
-            .with_min_inner_size([760.0, 520.0])
+            .with_inner_size([820.0, 560.0])
+            .with_min_inner_size([560.0, 380.0])
             .with_icon(icon),
         ..Default::default()
     };
@@ -84,13 +88,13 @@ pub fn run() -> Result<()> {
 pub fn style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = [10.0, 8.0].into();
-        s.spacing.button_padding = [14.0, 7.0].into();
+        s.spacing.item_spacing = [8.0, 6.0].into();
+        s.spacing.button_padding = [10.0, 5.0].into();
         for (kind, size) in [
-            (egui::TextStyle::Heading, 24.0),
-            (egui::TextStyle::Body, 15.0),
-            (egui::TextStyle::Button, 15.0),
-            (egui::TextStyle::Small, 12.5),
+            (egui::TextStyle::Heading, 18.0),
+            (egui::TextStyle::Body, 13.5),
+            (egui::TextStyle::Button, 13.5),
+            (egui::TextStyle::Small, 11.5),
         ] {
             s.text_styles.insert(kind, egui::FontId::proportional(size));
         }
@@ -123,8 +127,8 @@ fn card<R>(ui: &mut Ui, highlight: bool, content: impl FnOnce(&mut Ui) -> R) -> 
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, if highlight { MINT } else { LINE }))
-        .corner_radius(12)
-        .inner_margin(Margin::symmetric(18, 14))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             content(ui)
@@ -249,8 +253,8 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         let size = self.logo.resolution_vec2();
-        ui.image((self.logo.id(), size * (150.0 / size.x)));
-        ui.add_space(18.0);
+        ui.image((self.logo.id(), size * (112.0 / size.x)));
+        ui.add_space(12.0);
         for (page, name) in
             [(Page::Versions, "Android versions"), (Page::Devices, "Devices"), (Page::Settings, "Settings")]
         {
@@ -258,7 +262,7 @@ impl App {
             let text = RichText::new(name).color(if on { MINT } else { QUIET });
             let button = Button::new(text)
                 .fill(if on { INK } else { Color32::TRANSPARENT })
-                .min_size([ui.available_width(), 36.0].into());
+                .min_size([ui.available_width(), 28.0].into());
             if ui.add(button).clicked() {
                 self.page = page;
             }
@@ -320,7 +324,7 @@ impl App {
                     if best {
                         ui.label(RichText::new("Recommended for you").color(MINT).small());
                     }
-                    ui.label(RichText::new(p.title()).size(if best { 22.0 } else { 17.0 }).strong());
+                    ui.label(RichText::new(p.title()).size(if best { 17.0 } else { 14.5 }).strong());
                     ui.label(quiet(format!("{} · revision {}", p.detail(), crate::catalog::dotted(&p.revision))));
                     if best {
                         ui.label(quiet("The newest finished Android with the Play Store that the engine can run."));
@@ -354,7 +358,7 @@ impl App {
 
     fn devices(&mut self, ui: &mut Ui) {
         ui.heading("Devices");
-        ui.label(quiet("Running devices keep running when this window closes."));
+        ui.label(quiet("Each device opens in its own window. Devices keep running when this window closes."));
         let disk = self.shared.disk.lock().unwrap().clone();
         if disk.devices.is_empty() {
             ui.label(quiet("No device yet. Download an Android version, then create a device from it."));
@@ -367,7 +371,7 @@ impl App {
             card(ui, false, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&d.name).size(17.0).strong());
+                        ui.label(RichText::new(&d.name).size(14.5).strong());
                         ui.label(quiet(d.image.split(';').nth(1).unwrap_or_default().replace("android-", "API ")));
                         ui.label(quiet(d.dir.display().to_string()).small());
                     });
@@ -590,9 +594,9 @@ fn progress(ui: &mut Ui, job: &Job) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         egui::Panel::left("sidebar")
-            .exact_size(190.0)
+            .exact_size(148.0)
             .resizable(false)
-            .frame(Frame::new().fill(PANEL).inner_margin(16))
+            .frame(Frame::new().fill(PANEL).inner_margin(12))
             .show(ui, |ui| self.sidebar(ui));
         let message = self.shared.message.lock().unwrap().clone();
         if let Some(text) = message {
@@ -605,7 +609,7 @@ impl eframe::App for App {
                 });
             });
         }
-        egui::CentralPanel::default().frame(Frame::new().fill(PAGE).inner_margin(24)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().fill(PAGE).inner_margin(16)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page {
                 Page::Versions => self.versions(ui),
                 Page::Devices => self.devices(ui),
