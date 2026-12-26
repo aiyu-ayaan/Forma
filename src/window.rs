@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 const BEZEL: f32 = 8.0;
 const GAP: f32 = 8.0;
+/// The longer side of the picture never gets smaller; at this size an upright device is as high as the toolbar.
+const SMALLEST: f32 = BAR.y - 2.0 * BEZEL;
 const BAR: Vec2 = vec2(44.0, 512.0);
 const BUTTON: Vec2 = vec2(34.0, 32.0);
 /// Long side of the picture when the window opens.
@@ -36,6 +38,12 @@ struct Window {
     /// Size of the picture as the window shows it.
     shown: Vec2,
     fitted: bool,
+    monitor: Option<Vec2>,
+    /// When Forma itself last changed the size of the window.
+    placed: Instant,
+    /// Size of the window, and when the user last changed it.
+    size: Vec2,
+    pulled: Option<Instant>,
     layout: usize,
     error: Option<String>,
     notice: Option<(String, Instant)>,
@@ -103,6 +111,10 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
                 screen: None,
                 shown,
                 fitted: false,
+                monitor: None,
+                placed: Instant::now(),
+                size: Vec2::ZERO,
+                pulled: None,
                 layout: 0,
                 error: None,
                 notice: None,
@@ -221,11 +233,17 @@ impl Window {
                 self.session = None;
             }
         }
+        // On a smaller monitor the window has to shrink.
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        self.fitted &= self.monitor == monitor;
+        self.monitor = monitor;
         if let Some(t) = self.screen.as_ref().filter(|_| !self.fitted) {
             self.fitted = true;
-            let monitor = ctx.input(|i| i.viewport().monitor_size);
             let size = picture_size(t.resolution_vec2(), self.shown.max_elem(), monitor);
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size(size)));
+            let least = window_size(picture_size(t.resolution_vec2(), SMALLEST, monitor));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(least));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size(size).max(least)));
+            self.placed = Instant::now();
         }
         // A terminal or an AI agent can stop the device too.
         if self.session.is_some() && self.ending.is_none() {
@@ -431,6 +449,37 @@ impl Window {
         });
     }
 
+    /// While the user pulls at an edge: a border around the device and its new size.
+    fn outline(&mut self, ui: &mut Ui, all: Rect, body: Rect) {
+        const STAY: Duration = Duration::from_millis(800);
+        if (all.size() - self.size).abs().max_elem() > 0.5 {
+            self.size = all.size();
+            // The desktop answers a change by Forma a moment later.
+            self.pulled = (self.placed.elapsed() > Duration::from_secs(1)).then(Instant::now);
+        }
+        let Some(since) = self.pulled else { return };
+        let Some(left) = STAY.checked_sub(since.elapsed()) else {
+            // The phone keeps its shape, so the window can be larger than it. That rest would swallow clicks.
+            self.pulled = None;
+            self.fitted = false;
+            ui.ctx().request_repaint();
+            return;
+        };
+        ui.ctx().request_repaint_after(left);
+        let painter =
+            ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("outline")));
+        let r = body.shrink(1.0);
+        let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+        painter.extend(egui::Shape::dashed_line(&corners, Stroke::new(2.0, MINT), 8.0, 5.0));
+        let device = &LAYOUTS[self.layout];
+        let part = self.shown.max_elem() * ui.ctx().pixels_per_point() / device.width.max(device.height) as f32;
+        let text = format!("{:.0} × {:.0}  ·  {:.0} %", self.shown.x, self.shown.y, part * 100.0);
+        let text = painter.layout_no_wrap(text, egui::FontId::proportional(16.0), Color32::WHITE);
+        let place = Rect::from_center_size(body.center(), text.size() + vec2(24.0, 14.0));
+        painter.rect_filled(place, 10, CARD);
+        painter.galley(place.min + vec2(12.0, 7.0), text, Color32::WHITE);
+    }
+
     fn install_dropped(&mut self, ctx: &egui::Context) {
         let Some(session) = &self.session else { return };
         for file in ctx.input(|i| i.raw.dropped_files.clone()) {
@@ -468,6 +517,7 @@ impl eframe::App for Window {
         let body = Rect::from_min_size(start, self.shown + Vec2::splat(2.0 * BEZEL));
         self.device(ui, body);
         self.toolbar(ui, Rect::from_min_size(pos2(body.right() + GAP, all.top()), BAR));
+        self.outline(ui, all, body);
         self.install_dropped(&ctx);
     }
 }
