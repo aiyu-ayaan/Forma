@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -239,10 +239,7 @@ mod tests {
             let mut buf = [0; 4096];
             let n = s.read(&mut buf).unwrap();
             let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-            let from = request
-                .split("bytes=")
-                .nth(1)
-                .and_then(|r| r.split('-').next()?.parse::<usize>().ok());
+            let from = request.split("bytes=").nth(1).and_then(|r| r.split('-').next()?.parse::<usize>().ok());
             let (status, body) = match from {
                 Some(f) => ("206 Partial Content", &data[f..]),
                 None => ("200 OK", data),

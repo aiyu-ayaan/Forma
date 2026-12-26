@@ -51,7 +51,9 @@ pub fn running(devices: &[Device]) -> Vec<Running> {
             let pid: u32 = path.file_stem()?.to_str()?.strip_prefix("pid_")?.parse().ok()?;
             let ini = read_ini(&path);
             let name = ini.get("avd.id").or(ini.get("avd.name"))?;
-            devices.iter().find(|d| &d.name == name && ini.get("avd.dir").is_some_and(|p| d.dir == PathBuf::from(p)))?;
+            devices
+                .iter()
+                .find(|d| &d.name == name && ini.get("avd.dir").is_some_and(|p| d.dir == PathBuf::from(p)))?;
             // A crashed engine leaves its file behind.
             if cfg!(target_os = "linux") && !PathBuf::from(format!("/proc/{pid}")).exists() {
                 return None;

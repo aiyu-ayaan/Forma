@@ -156,7 +156,11 @@ impl App {
             screen: None,
             show_all: false,
             dialog: None,
-            logo: ctx.load_texture("logo", image, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))),
+            logo: ctx.load_texture(
+                "logo",
+                image,
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+            ),
         };
         app.load_catalog();
         app.watch_disk();
@@ -512,8 +516,16 @@ impl App {
         ui.heading("Settings");
         card(ui, false, |ui| {
             for (name, hint, value) in [
-                ("Folder for Android images", "The engine and the images. New downloads go here.", &mut self.images_dir),
-                ("Folder for device data", "Apps and files of new devices. Existing devices stay where they are.", &mut self.devices_dir),
+                (
+                    "Folder for Android images",
+                    "The engine and the images. New downloads go here.",
+                    &mut self.images_dir,
+                ),
+                (
+                    "Folder for device data",
+                    "Apps and files of new devices. Existing devices stay where they are.",
+                    &mut self.devices_dir,
+                ),
             ] {
                 let label = ui.label(RichText::new(name).strong());
                 ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY)).labelled_by(label.id);
@@ -565,7 +577,9 @@ impl App {
                 Dialog::Licence { image, id, text } => {
                     ui.heading("Google's licence");
                     ui.label(quiet(format!("Google asks you to accept these terms before the download ({id}).")));
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| ui.label(RichText::new(text.as_str()).small()));
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| ui.label(RichText::new(text.as_str()).small()));
                     ui.horizontal(|ui| {
                         if ui.add(primary("Accept and download")).clicked() {
                             open = false;
@@ -689,14 +703,21 @@ fn progress(ui: &mut Ui, job: &Job) {
                 _ => format!("{:.0} min left", left / 60.0),
             };
             let speed = format!("{:.1} MB/s", p.bytes_per_second / 1e6);
-            (p.done as f32 / p.total.max(1) as f32, format!("{} of {} · {speed} · {time}", human(p.done), human(p.total)))
+            (
+                p.done as f32 / p.total.max(1) as f32,
+                format!("{} of {} · {speed} · {time}", human(p.done), human(p.total)),
+            )
         }
         Phase::Checking => (1.0, "Checking the checksum".into()),
         Phase::Unpacking => (1.0, "Unpacking".into()),
     };
     ui.add_space(6.0);
     ui.add(
-        egui::ProgressBar::new(fraction).desired_height(10.0).fill(MINT).corner_radius(5).animate(p.phase != Phase::Downloading),
+        egui::ProgressBar::new(fraction)
+            .desired_height(10.0)
+            .fill(MINT)
+            .corner_radius(5)
+            .animate(p.phase != Phase::Downloading),
     );
     ui.horizontal(|ui| {
         ui.label(RichText::new(part).small());

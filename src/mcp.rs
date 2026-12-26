@@ -2,8 +2,8 @@
 
 use crate::catalog::{Catalog, dotted};
 use crate::download::{Jobs, Phase, human};
-use crate::store::Store;
 use crate::engine::{self, Control, LAYOUTS};
+use crate::store::Store;
 use anyhow::{Context, Result};
 use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
@@ -110,33 +110,37 @@ impl Server {
     /// List the Android system images Google offers, with size, whether each is installed, and the recommended one.
     #[tool(annotations(read_only_hint = true))]
     async fn list_images(&self, Parameters(p): Parameters<ListImages>) -> Result<String, String> {
-        text(async {
-            let (store, catalog) = (Store::open()?, self.catalog().await?);
-            let best = catalog.recommended().map(|b| b.id.clone());
-            let images: Vec<_> = catalog
-                .images
-                .iter()
-                .filter(|i| p.all || !i.special)
-                .map(|i| {
-                    json!({"image": i.id, "name": i.title(), "detail": i.detail(), "revision": dotted(&i.revision),
+        text(
+            async {
+                let (store, catalog) = (Store::open()?, self.catalog().await?);
+                let best = catalog.recommended().map(|b| b.id.clone());
+                let images: Vec<_> = catalog
+                    .images
+                    .iter()
+                    .filter(|i| p.all || !i.special)
+                    .map(|i| {
+                        json!({"image": i.id, "name": i.title(), "detail": i.detail(), "revision": dotted(&i.revision),
                         "size": human(i.size), "installed": store.installed_revision(&i.id).is_some(),
                         "recommended": Some(&i.id) == best.as_ref()})
-                })
-                .collect();
-            Ok(json!({"engine_installed": store.installed_revision("emulator"), "images": images}))
-        }
-        .await)
+                    })
+                    .collect();
+                Ok(json!({"engine_installed": store.installed_revision("emulator"), "images": images}))
+            }
+            .await,
+        )
     }
 
     /// Download an image in the background, with the emulator engine if it is missing. Ask download_status for the
     /// progress. Calling it again resumes a stopped download. The user must have accepted Google's licence in Forma.
     #[tool]
     async fn download_image(&self, Parameters(p): Parameters<ImageId>) -> Result<String, String> {
-        text(async {
-            self.jobs.start(&Store::open()?, self.catalog().await?, &p.image)?;
-            Ok(json!({"started": p.image}))
-        }
-        .await)
+        text(
+            async {
+                self.jobs.start(&Store::open()?, self.catalog().await?, &p.image)?;
+                Ok(json!({"started": p.image}))
+            }
+            .await,
+        )
     }
 
     /// Progress of the downloads that this server started.
@@ -169,25 +173,27 @@ impl Server {
     /// List the devices of Forma and which of them run, with the adb serial, the layout and whether Android has booted.
     #[tool(annotations(read_only_hint = true))]
     async fn list_devices(&self) -> Result<String, String> {
-        text(async {
-            let devices = Store::open()?.devices();
-            let running = engine::running(&devices);
-            let mut list = Vec::new();
-            for d in devices {
-                let mut entry = json!({"device": d.name, "image": d.image, "running": false});
-                if let Some(r) = running.iter().find(|r| r.name == d.name) {
-                    entry["running"] = json!(true);
-                    entry["adb_serial"] = json!(r.serial);
-                    if let Ok(mut c) = Control::connect(r).await {
-                        entry["booted"] = json!(c.booted().await.ok());
-                        entry["layout"] = json!(c.layout().await.ok().and_then(|l| LAYOUTS.get(l)).map(|l| l.0));
+        text(
+            async {
+                let devices = Store::open()?.devices();
+                let running = engine::running(&devices);
+                let mut list = Vec::new();
+                for d in devices {
+                    let mut entry = json!({"device": d.name, "image": d.image, "running": false});
+                    if let Some(r) = running.iter().find(|r| r.name == d.name) {
+                        entry["running"] = json!(true);
+                        entry["adb_serial"] = json!(r.serial);
+                        if let Ok(mut c) = Control::connect(r).await {
+                            entry["booted"] = json!(c.booted().await.ok());
+                            entry["layout"] = json!(c.layout().await.ok().and_then(|l| LAYOUTS.get(l)).map(|l| l.0));
+                        }
                     }
+                    list.push(entry);
                 }
-                list.push(entry);
+                Ok(json!(list))
             }
-            Ok(json!(list))
-        }
-        .await)
+            .await,
+        )
     }
 
     /// Create a device from an installed image. It can switch between phone, foldable, tablet and desktop.
@@ -199,35 +205,41 @@ impl Server {
     /// Start a device. Returns when the engine answers; ask list_devices until booted is true.
     #[tool]
     async fn start_device(&self, Parameters(p): Parameters<Name>) -> Result<String, String> {
-        text(async {
-            let r = tokio::task::spawn_blocking(move || engine::start(&Store::open()?, &p.device)).await??;
-            Ok(json!({"started": r.name, "adb_serial": r.serial}))
-        }
-        .await)
+        text(
+            async {
+                let r = tokio::task::spawn_blocking(move || engine::start(&Store::open()?, &p.device)).await??;
+                Ok(json!({"started": r.name, "adb_serial": r.serial}))
+            }
+            .await,
+        )
     }
 
     /// Stop a running device. Its state is saved.
     #[tool]
     async fn stop_device(&self, Parameters(p): Parameters<Name>) -> Result<String, String> {
-        text(async {
-            self.control(&p.device).await?.shut_down().await?;
-            Ok(json!({"stopping": p.device}))
-        }
-        .await)
+        text(
+            async {
+                self.control(&p.device).await?.shut_down().await?;
+                Ok(json!({"stopping": p.device}))
+            }
+            .await,
+        )
     }
 
     /// Switch a running device to phone, foldable, tablet or desktop.
     #[tool]
     async fn set_layout(&self, Parameters(p): Parameters<SetLayout>) -> Result<String, String> {
-        text(async {
-            let layout = LAYOUTS
-                .iter()
-                .position(|l| l.0.eq_ignore_ascii_case(&p.layout))
-                .context("Use phone, foldable, tablet or desktop")?;
-            self.control(&p.device).await?.set_layout(layout).await?;
-            Ok(json!({"layout": LAYOUTS[layout].0}))
-        }
-        .await)
+        text(
+            async {
+                let layout = LAYOUTS
+                    .iter()
+                    .position(|l| l.0.eq_ignore_ascii_case(&p.layout))
+                    .context("Use phone, foldable, tablet or desktop")?;
+                self.control(&p.device).await?.set_layout(layout).await?;
+                Ok(json!({"layout": LAYOUTS[layout].0}))
+            }
+            .await,
+        )
     }
 
     /// Install an APK file on a running device.
@@ -247,27 +259,29 @@ impl Server {
     /// Tap, swipe, type text or press a key on a running device. Give one of them, or several that run in this order.
     #[tool]
     async fn tap_swipe_type(&self, Parameters(p): Parameters<Input>) -> Result<String, String> {
-        text(async {
-            let mut c = self.control(&p.device).await?;
-            match (p.tap, p.swipe_to) {
-                (Some([x, y]), Some([x2, y2])) => c.swipe((x, y), (x2, y2)).await?,
-                (Some([x, y]), None) => {
-                    c.touch(x, y, true).await?;
-                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-                    c.touch(x, y, false).await?;
+        text(
+            async {
+                let mut c = self.control(&p.device).await?;
+                match (p.tap, p.swipe_to) {
+                    (Some([x, y]), Some([x2, y2])) => c.swipe((x, y), (x2, y2)).await?,
+                    (Some([x, y]), None) => {
+                        c.touch(x, y, true).await?;
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        c.touch(x, y, false).await?;
+                    }
+                    (None, Some(_)) => anyhow::bail!("swipe_to needs tap as its start"),
+                    (None, None) => {}
                 }
-                (None, Some(_)) => anyhow::bail!("swipe_to needs tap as its start"),
-                (None, None) => {}
+                if let Some(t) = &p.text {
+                    c.text(t).await?;
+                }
+                if let Some(k) = &p.key {
+                    c.key(k).await?;
+                }
+                Ok(json!("done"))
             }
-            if let Some(t) = &p.text {
-                c.text(t).await?;
-            }
-            if let Some(k) = &p.key {
-                c.key(k).await?;
-            }
-            Ok(json!("done"))
-        }
-        .await)
+            .await,
+        )
     }
 
     /// Read the newest lines of logcat from a running device.

@@ -65,9 +65,9 @@ impl Catalog {
         for list in IMAGE_LISTS {
             let base = format!("{BASE}sys-img/{list}/");
             let found = parse(&get(&format!("{base}sys-img2-3.xml"))?, &base, &mut catalog.licences)?;
-            catalog.images.extend(
-                found.into_iter().filter(|p| p.id.starts_with("system-images;") && p.id.ends_with(abi)),
-            );
+            catalog
+                .images
+                .extend(found.into_iter().filter(|p| p.id.starts_with("system-images;") && p.id.ends_with(abi)));
         }
         catalog.images = newest_first(catalog.images);
         if catalog.engine.is_none() || catalog.images.is_empty() {
@@ -153,11 +153,7 @@ fn parse(xml: &str, base: &str, licences: &mut HashMap<String, String>) -> Resul
             licences.insert(id.into(), body.trim().into());
         }
     }
-    Ok(doc
-        .descendants()
-        .filter(|n| n.has_tag_name("remotePackage"))
-        .filter_map(|n| package(n, base))
-        .collect())
+    Ok(doc.descendants().filter(|n| n.has_tag_name("remotePackage")).filter_map(|n| package(n, base)).collect())
 }
 
 fn package<'a>(node: Node<'a, 'a>, base: &str) -> Option<Package> {
