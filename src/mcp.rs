@@ -2,16 +2,75 @@
 
 use crate::catalog::{Catalog, dotted};
 use crate::download::{Jobs, Phase, human};
-use crate::engine::{self, Control, LAYOUTS};
+use crate::engine::{self, Control, LAYOUTS, Running};
 use crate::store::Store;
-use anyhow::{Context, Result};
+use crate::window;
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::json;
+use std::time::Duration;
 use tokio::sync::OnceCell;
+
+const BOOT_LIMIT: Duration = Duration::from_secs(240);
+
+const INSTRUCTIONS: &str = "\
+Forma downloads Android system images and runs them as devices on this computer.
+
+Steps: list_images, download_image if none is installed, create_device, start_device, then work with the device, then \
+stop_device.
+
+Ways to start a device (start_device):
+- mode headless, the default: no window. Best for tests and work on your own. All tools and adb work.
+- mode window: the user sees the device and can use it at the same time. It also opens a window for a device that \
+runs headless. It needs a desktop session.
+- fresh_boot true: Android boots from the beginning. Otherwise it continues from the saved state within seconds.
+- save_state false: nothing is saved at the stop, so the next start boots from the beginning. Apps and files stay.
+- layout phone, foldable, tablet or desktop: the screen size and density. set_layout changes it while the device runs, \
+so one device tests all of them.
+- wait_for_boot true: returns when Android is ready for apps.
+
+Several devices can run at once. Each one uses about 4 GB of memory. After the start use adb with the returned \
+adb_serial, or the tools install_apk, screenshot, tap_swipe_type and read_logs. The same from a shell: \
+`forma -list-avds`, `forma -avd NAME -headless`, `forma stop NAME`; see `forma -help`.
+
+Deleting a device always needs a click by the user in Forma. Stop only the devices that you started.";
+
+fn layout_number(name: &str) -> Result<usize> {
+    LAYOUTS.iter().position(|l| l.name.eq_ignore_ascii_case(name)).context("Use phone, foldable, tablet or desktop")
+}
+
+fn start(p: &StartDevice) -> Result<Running> {
+    let mut store = Store::open()?;
+    let runs = engine::find(&store, &p.device);
+    if runs.is_ok() && (p.fresh_boot || p.save_state.is_some()) {
+        bail!("{} already runs. fresh_boot and save_state count only at the start, so stop it first", p.device);
+    }
+    let mut options: Vec<String> = Vec::new();
+    if p.fresh_boot {
+        options.push("-no-snapshot-load".into());
+    }
+    store.settings.save_state = p.save_state.unwrap_or(store.settings.save_state);
+    if matches!(p.mode, Mode::Headless) || window::is_open(&store, &p.device) {
+        return engine::start(&store, &p.device, &options);
+    }
+    if !engine::has_screen() {
+        bail!("There is no desktop session for a window. Use mode headless");
+    }
+    // The device starts here, with its options, and the window then connects to it.
+    let running = engine::start(&store, &p.device, &options)?;
+    let mut child = window::spawn(&p.device)?;
+    std::thread::sleep(Duration::from_secs(1));
+    if child.try_wait()?.is_some() {
+        window::outcome(child.wait_with_output()?)?;
+    } else {
+        std::thread::spawn(move || child.wait_with_output());
+    }
+    Ok(running)
+}
 
 #[derive(Default)]
 struct Server {
@@ -44,6 +103,34 @@ struct CreateDevice {
     name: String,
     /// Installed image id from list_images.
     image: String,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    /// No window. The device works the same for every tool here and for adb.
+    #[default]
+    Headless,
+    /// A window on the desktop, so the user can watch and touch the device too.
+    Window,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct StartDevice {
+    device: String,
+    /// headless (default) or window.
+    #[serde(default)]
+    mode: Mode,
+    /// Boot Android from the beginning instead of continuing from the saved state. Apps and files stay.
+    #[serde(default)]
+    fresh_boot: bool,
+    /// Whether stopping saves the state, so that the next start is fast. The user's setting when left out.
+    save_state: Option<bool>,
+    /// phone, foldable, tablet or desktop. A device starts as phone. Implies wait_for_boot.
+    layout: Option<String>,
+    /// Return only when Android has booted and apps can be installed. A first boot takes a minute or more.
+    #[serde(default)]
+    wait_for_boot: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -175,7 +262,8 @@ impl Server {
     async fn list_devices(&self) -> Result<String, String> {
         text(
             async {
-                let devices = Store::open()?.devices();
+                let store = Store::open()?;
+                let devices = store.devices();
                 let running = engine::running(&devices);
                 let mut list = Vec::new();
                 for d in devices {
@@ -183,6 +271,8 @@ impl Server {
                     if let Some(r) = running.iter().find(|r| r.name == d.name) {
                         entry["running"] = json!(true);
                         entry["adb_serial"] = json!(r.serial);
+                        let open = window::is_open(&store, &d.name);
+                        entry["mode"] = json!(if open { "window" } else { "headless" });
                         if let Ok(mut c) = Control::connect(r).await {
                             entry["booted"] = json!(c.booted().await.ok());
                             entry["layout"] = json!(c.layout().await.ok().and_then(|l| LAYOUTS.get(l)).map(|l| l.name));
@@ -202,13 +292,34 @@ impl Server {
         text((|| Ok(json!({"created": Store::open()?.create_device(&p.name, &p.image)?.name})))())
     }
 
-    /// Start a device. Returns when the engine answers; ask list_devices until booted is true.
+    /// Start a device, headless or with a window. Without wait_for_boot it returns when the engine answers; ask
+    /// list_devices until booted is true. On a device that already runs, mode window opens its window; the boot
+    /// options need a stopped device.
     #[tool]
-    async fn start_device(&self, Parameters(p): Parameters<Name>) -> Result<String, String> {
+    async fn start_device(&self, Parameters(p): Parameters<StartDevice>) -> Result<String, String> {
         text(
             async {
-                let r = tokio::task::spawn_blocking(move || engine::start(&Store::open()?, &p.device, &[])).await??;
-                Ok(json!({"started": r.name, "adb_serial": r.serial}))
+                let layout = p.layout.as_deref().map(layout_number).transpose()?;
+                let wait = p.wait_for_boot || layout.is_some();
+                let (mode, r) = (p.mode, tokio::task::spawn_blocking(move || start(&p)).await??);
+                let mut answer = json!({"started": r.name, "adb_serial": r.serial, "booted": false,
+                    "mode": match mode { Mode::Headless => "headless", Mode::Window => "window" }});
+                if wait {
+                    let mut c = Control::connect(&r).await?;
+                    let began = std::time::Instant::now();
+                    while !c.booted().await? {
+                        if began.elapsed() > BOOT_LIMIT {
+                            bail!("{} runs, but Android has not booted yet. Ask list_devices later", r.name);
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    answer["booted"] = json!(true);
+                    if let Some(l) = layout {
+                        c.set_layout(l).await?;
+                        answer["layout"] = json!(LAYOUTS[l].name);
+                    }
+                }
+                Ok(answer)
             }
             .await,
         )
@@ -231,10 +342,7 @@ impl Server {
     async fn set_layout(&self, Parameters(p): Parameters<SetLayout>) -> Result<String, String> {
         text(
             async {
-                let layout = LAYOUTS
-                    .iter()
-                    .position(|l| l.name.eq_ignore_ascii_case(&p.layout))
-                    .context("Use phone, foldable, tablet or desktop")?;
+                let layout = layout_number(&p.layout)?;
                 self.control(&p.device).await?.set_layout(layout).await?;
                 Ok(json!({"layout": LAYOUTS[layout].name}))
             }
@@ -266,10 +374,10 @@ impl Server {
                     (Some([x, y]), Some([x2, y2])) => c.swipe((x, y), (x2, y2)).await?,
                     (Some([x, y]), None) => {
                         c.touch(x, y, true).await?;
-                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
                         c.touch(x, y, false).await?;
                     }
-                    (None, Some(_)) => anyhow::bail!("swipe_to needs tap as its start"),
+                    (None, Some(_)) => bail!("swipe_to needs tap as its start"),
                     (None, None) => {}
                 }
                 if let Some(t) = &p.text {
@@ -311,8 +419,7 @@ impl Server {
 #[tool_handler]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("Forma downloads Android system images and runs them as devices on this computer.")
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(INSTRUCTIONS)
     }
 }
 
