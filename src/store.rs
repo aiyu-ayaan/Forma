@@ -1,0 +1,278 @@
+//! Settings, folders and virtual devices on disk.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+/// Written into a package folder once it is complete; holds the revision.
+pub const MARKER: &str = "forma.revision";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Engine and system images.
+    pub images_dir: PathBuf,
+    /// Default folder for the user data of new devices.
+    pub devices_dir: PathBuf,
+    /// Licence id to the SHA-1 of the text that was accepted.
+    pub accepted: BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let data = dirs().map_or_else(|| PathBuf::from("forma"), |d| d.data_local_dir().to_path_buf());
+        Self { images_dir: data.join("images"), devices_dir: data.join("devices"), accepted: BTreeMap::new() }
+    }
+}
+
+fn dirs() -> Option<directories::ProjectDirs> {
+    directories::ProjectDirs::from("", "", "forma")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub name: String,
+    pub image: String,
+    pub dir: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    config_dir: PathBuf,
+    pub settings: Settings,
+}
+
+impl Store {
+    pub fn open() -> Result<Self> {
+        // FORMA_CONFIG_DIR keeps a second, separate setup, for example for tests.
+        let config_dir = match std::env::var_os("FORMA_CONFIG_DIR") {
+            Some(d) => d.into(),
+            None => dirs().context("No home folder found")?.config_dir().to_path_buf(),
+        };
+        Self::open_at(config_dir)
+    }
+
+    fn open_at(config_dir: PathBuf) -> Result<Self> {
+        let file = config_dir.join("settings.json");
+        let settings = match fs::read_to_string(&file) {
+            Ok(t) => serde_json::from_str(&t).with_context(|| format!("{} is damaged", file.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => return Err(e).with_context(|| format!("Cannot read {}", file.display())),
+        };
+        Ok(Self { config_dir, settings })
+    }
+
+    pub fn save(&self) -> Result<()> {
+        fs::create_dir_all(self.avd_home())?;
+        write_atomic(&self.config_dir.join("settings.json"), &serde_json::to_string_pretty(&self.settings)?)
+    }
+
+    pub fn accepted(&self, licence: &str, text: &str) -> bool {
+        self.settings.accepted.get(licence) == Some(&hash(text))
+    }
+
+    pub fn accept(&mut self, licence: &str, text: &str) -> Result<()> {
+        self.settings.accepted.insert(licence.into(), hash(text));
+        self.save()
+    }
+
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.settings.images_dir.join("downloads")
+    }
+
+    /// Google's engine expects this folder layout.
+    pub fn sdk_dir(&self) -> PathBuf {
+        self.settings.images_dir.join("sdk")
+    }
+
+    pub fn package_dir(&self, id: &str) -> Result<PathBuf> {
+        let path: PathBuf = id.split(';').collect();
+        if id.is_empty() || path.components().any(|c| !matches!(c, Component::Normal(_))) {
+            bail!("Not a valid package id: {id}");
+        }
+        Ok(self.sdk_dir().join(path))
+    }
+
+    pub fn installed_revision(&self, id: &str) -> Option<String> {
+        fs::read_to_string(self.package_dir(id).ok()?.join(MARKER)).ok()
+    }
+
+    pub fn avd_home(&self) -> PathBuf {
+        self.config_dir.join("avd")
+    }
+
+    pub fn devices(&self) -> Vec<Device> {
+        let mut found: Vec<Device> = fs::read_dir(self.avd_home())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let path = e.ok()?.path();
+                if path.extension()? != "ini" {
+                    return None;
+                }
+                let ini = read_ini(&path);
+                Some(Device {
+                    name: path.file_stem()?.to_str()?.into(),
+                    image: ini.get("forma.image")?.clone(),
+                    dir: ini.get("path")?.into(),
+                })
+            })
+            .collect();
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        found
+    }
+
+    pub fn device(&self, name: &str) -> Result<Device> {
+        self.devices().into_iter().find(|d| d.name == name).with_context(|| format!("There is no device named {name}"))
+    }
+
+    /// Creates a resizable device: one device that can be a phone, foldable, tablet or desktop.
+    pub fn create_device(&self, name: &str, image: &str) -> Result<Device> {
+        if name.is_empty()
+            || name.len() > 40
+            || name.starts_with(['-', '.'])
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+        {
+            bail!("Use up to 40 letters, digits, dots, dashes or underscores for the name");
+        }
+        if self.devices().iter().any(|d| d.name.eq_ignore_ascii_case(name)) {
+            bail!("A device named {name} already exists");
+        }
+        if self.installed_revision(image).is_none() {
+            bail!("Download the image first: {image}");
+        }
+        let parts: Vec<&str> = image.split(';').collect();
+        let [_, target, tag, abi] = parts[..] else { bail!("Not a system image: {image}") };
+        let dir = self.settings.devices_dir.join(format!("{name}.avd"));
+        if dir.exists() {
+            bail!("{} already exists", dir.display());
+        }
+        fs::create_dir_all(&dir).with_context(|| format!("Cannot write to {}", dir.display()))?;
+        fs::create_dir_all(self.avd_home())?;
+        let arch = if abi == "arm64-v8a" { "arm64" } else { abi };
+        // No calls, no GPS and never the real webcam: decisions of the owner.
+        fs::write(
+            dir.join("config.ini"),
+            format!(
+                "AvdId={name}\navd.ini.displayname={name}\nabi.type={abi}\nhw.cpu.arch={arch}\nhw.cpu.ncore=4\n\
+                 hw.ramSize=3072\nvm.heapSize=512\ndisk.dataPartition.size=8G\nhw.gpu.enabled=yes\nhw.gpu.mode=auto\n\
+                 hw.keyboard=yes\nhw.mainKeys=no\nhw.camera.back=emulated\nhw.camera.front=emulated\nhw.gps=no\n\
+                 hw.gsmModem=no\nhw.audioInput=no\nhw.initialOrientation=portrait\nhw.device.name=resizable\n\
+                 hw.device.manufacturer=Generic\nhw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n\
+                 hw.resizable.configs=phone-0-1080-2400-420, foldable-1-2208-1840-420, tablet-2-1920-1200-240, desktop-3-1920-1080-160\n\
+                 image.sysdir.1=system-images/{target}/{tag}/{abi}/\ntag.id={tag}\nPlayStore.enabled={}\n\
+                 showDeviceFrame=no\nfastboot.forceColdBoot=no\n",
+                if tag.contains("playstore") { "yes" } else { "no" }
+            ),
+        )?;
+        write_atomic(
+            &self.avd_home().join(format!("{name}.ini")),
+            &format!("avd.ini.encoding=UTF-8\npath={}\ntarget={target}\nforma.image={image}\n", dir.display()),
+        )?;
+        self.device(name)
+    }
+
+    /// Removes the device and its user data. Callers must have a click by the user.
+    pub fn delete_device(&self, name: &str) -> Result<()> {
+        let device = self.device(name)?;
+        // Only ever remove a folder that Forma laid out itself.
+        if device.dir.extension().is_none_or(|e| e != "avd") || !device.dir.join("config.ini").is_file() {
+            bail!("{} does not look like a device folder", device.dir.display());
+        }
+        fs::remove_dir_all(&device.dir)?;
+        fs::remove_file(self.avd_home().join(format!("{name}.ini")))?;
+        self.clear_request(name);
+        Ok(())
+    }
+
+    /// Asks the user, in the app, to allow deleting a device. Used by the MCP server.
+    pub fn request_delete(&self, name: &str) -> Result<()> {
+        self.device(name)?;
+        fs::write(self.avd_home().join(format!("{name}.delete-request")), "")?;
+        Ok(())
+    }
+
+    pub fn delete_requested(&self, name: &str) -> bool {
+        self.avd_home().join(format!("{name}.delete-request")).exists()
+    }
+
+    pub fn clear_request(&self, name: &str) {
+        let _ = fs::remove_file(self.avd_home().join(format!("{name}.delete-request")));
+    }
+}
+
+pub fn read_ini(path: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().into(), v.trim().into()))
+        .collect()
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, text)?;
+    fs::rename(&temp, path).with_context(|| format!("Cannot write {}", path.display()))
+}
+
+fn hash(text: &str) -> String {
+    Sha1::digest(text).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IMAGE: &str = "system-images;android-37.2;google_apis_playstore;x86_64";
+
+    fn store(name: &str) -> (Store, PathBuf) {
+        let root = std::env::temp_dir().join(format!("forma-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut s = Store::open_at(root.join("config")).unwrap();
+        s.settings.images_dir = root.join("images");
+        s.settings.devices_dir = root.join("devices");
+        (s, root)
+    }
+
+    #[test]
+    fn device_life_cycle() {
+        let (s, root) = store("life");
+        assert!(s.create_device("one", IMAGE).is_err(), "needs an installed image");
+        let image = s.package_dir(IMAGE).unwrap();
+        fs::create_dir_all(&image).unwrap();
+        fs::write(image.join(MARKER), "8").unwrap();
+        for bad in ["", "-x", "../x", "a b", "a/b", "."] {
+            assert!(s.create_device(bad, IMAGE).is_err(), "{bad:?} must be refused");
+        }
+        let d = s.create_device("one", IMAGE).unwrap();
+        assert!(s.create_device("ONE", IMAGE).is_err());
+        assert_eq!(s.devices(), vec![d.clone()]);
+        assert_eq!(read_ini(&d.dir.join("config.ini"))["hw.camera.back"], "emulated");
+        s.request_delete("one").unwrap();
+        assert!(s.delete_requested("one") && d.dir.exists(), "a request deletes nothing");
+        s.delete_device("one").unwrap();
+        assert!(s.devices().is_empty() && !d.dir.exists() && !s.delete_requested("one"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn licence_counts_only_for_the_accepted_text() {
+        let (mut s, root) = store("licence");
+        s.accept("l", "terms").unwrap();
+        let again = Store::open_at(root.join("config")).unwrap();
+        assert!(again.accepted("l", "terms") && !again.accepted("l", "new terms"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn package_id_cannot_leave_the_folder() {
+        let (s, _) = store("path");
+        for bad in ["", "..", "a;../..;b", "/etc"] {
+            assert!(s.package_dir(bad).is_err(), "{bad:?}");
+        }
+    }
+}
