@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 const BEZEL: f32 = 8.0;
 const GAP: f32 = 8.0;
-/// The longer side of the picture never gets smaller; at this size an upright device is as high as the toolbar.
-const SMALLEST: f32 = BAR.y - 2.0 * BEZEL;
+/// Longer side of the picture as a part of the height of the monitor: at the start, and at least.
+const SHARE: f32 = 0.72;
+const LEAST: f32 = 0.55;
 const BAR: Vec2 = vec2(44.0, 512.0);
 const BUTTON: Vec2 = vec2(34.0, 32.0);
 /// Long side of the picture when the window opens.
@@ -39,6 +40,8 @@ struct Window {
     shown: Vec2,
     fitted: bool,
     monitor: Option<Vec2>,
+    /// Longer side of the picture as a part of the height of the monitor.
+    share: f32,
     /// When Forma itself last changed the size of the window.
     placed: Instant,
     /// Size of the window, and when the user last changed it.
@@ -112,6 +115,7 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
                 shown,
                 fitted: false,
                 monitor: None,
+                share: SHARE,
                 placed: Instant::now(),
                 size: Vec2::ZERO,
                 pulled: None,
@@ -233,16 +237,17 @@ impl Window {
                 self.session = None;
             }
         }
-        // On a smaller monitor the window has to shrink.
-        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        // On another monitor the window keeps its share of the height.
+        let monitor = ctx.input(|i| i.viewport().monitor_size).filter(|m| m.min_elem() > 0.0);
         self.fitted &= self.monitor == monitor;
         self.monitor = monitor;
-        if let Some(t) = self.screen.as_ref().filter(|_| !self.fitted) {
+        if !self.fitted {
             self.fitted = true;
-            let size = picture_size(t.resolution_vec2(), self.shown.max_elem(), monitor);
-            let least = window_size(picture_size(t.resolution_vec2(), SMALLEST, monitor));
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(least));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size(size).max(least)));
+            let pixels = self.screen.as_ref().map_or(self.shown, |t| t.resolution_vec2());
+            let height = monitor.map_or(1080.0, |m| m.y);
+            let size = |share: f32| window_size(picture_size(pixels, share * height, monitor));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size(LEAST)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size(self.share.max(LEAST))));
             self.placed = Instant::now();
         }
         // A terminal or an AI agent can stop the device too.
@@ -461,6 +466,7 @@ impl Window {
         let Some(left) = STAY.checked_sub(since.elapsed()) else {
             // The phone keeps its shape, so the window can be larger than it. That rest would swallow clicks.
             self.pulled = None;
+            self.share = self.shown.max_elem() / self.monitor.map_or(1080.0, |m| m.y);
             self.fitted = false;
             ui.ctx().request_repaint();
             return;
