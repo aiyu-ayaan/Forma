@@ -236,6 +236,15 @@ impl Store {
     }
 }
 
+/// A new file for a picture or a video of a device, in the user's own folder for them.
+pub fn capture_file(device: &str, extension: &str) -> PathBuf {
+    let user = directories::UserDirs::new();
+    let folder = user.as_ref().and_then(|d| if extension == "png" { d.picture_dir() } else { d.video_dir() });
+    let folder = folder.filter(|f| f.is_dir()).map_or_else(std::env::temp_dir, Path::to_path_buf);
+    let seconds = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+    folder.join(format!("{device}-{seconds}.{extension}"))
+}
+
 pub fn read_ini(path: &Path) -> BTreeMap<String, String> {
     fs::read_to_string(path)
         .unwrap_or_default()

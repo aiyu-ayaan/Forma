@@ -4,7 +4,7 @@
 use crate::app::{CARD, INK, LINE, MINT, PANEL, QUIET, RED, style};
 use crate::engine::{self, LAYOUTS, Running};
 use crate::screen::{Action, Session};
-use crate::store::Store;
+use crate::store::{Store, capture_file};
 use anyhow::{Context, Result, bail};
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Frame, Pos2, Rect, ResizeDirection, RichText, Sense, Stroke, Ui, Vec2,
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 const BEZEL: f32 = 8.0;
 const GAP: f32 = 8.0;
-const BAR: Vec2 = vec2(44.0, 456.0);
+const BAR: Vec2 = vec2(44.0, 488.0);
 const BUTTON: Vec2 = vec2(34.0, 32.0);
 /// Long side of the picture when the window opens.
 const LONG: f32 = 760.0;
@@ -230,12 +230,19 @@ impl Window {
         }
     }
 
-    fn screenshot(&self) {
-        let folder = directories::UserDirs::new()
-            .and_then(|d| d.picture_dir().map(|p| p.to_path_buf()))
-            .unwrap_or_else(std::env::temp_dir);
-        let seconds = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
-        self.send(Action::Screenshot(folder.join(format!("{}-{seconds}.png", self.name))));
+    /// Starts or finishes a recording away from the window; the result arrives as a message.
+    fn record(&self, ctx: &egui::Context) {
+        let Some(session) = &self.session else { return };
+        let (running, view, ctx) = (session.running.clone(), session.view.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = if running.recording() {
+                running.finish_recording().map(|file| file.map(|f| format!("Saved {}", f.display())))
+            } else {
+                running.record(&capture_file(&running.name, "webm")).map(|()| Some("Recording".into()))
+            };
+            view.lock().unwrap().message = result.unwrap_or_else(|e| Some(format!("{e:#}")));
+            ctx.request_repaint();
+        });
     }
 
     fn device(&mut self, ui: &mut Ui, body: Rect) {
@@ -318,7 +325,12 @@ impl Window {
         }
         line(ui);
         if tool(ui, Icon::Camera, "Take screenshot").clicked() {
-            self.screenshot();
+            self.send(Action::Screenshot(capture_file(&self.name, "png")));
+        }
+        let recording = self.session.as_ref().is_some_and(|s| s.running.recording());
+        let (icon, name) = if recording { (Icon::Finish, "Finish recording") } else { (Icon::Record, "Record video") };
+        if tool(ui, icon, name).clicked() {
+            self.record(ui.ctx());
         }
         let r = tool(ui, Icon::Layout, "Layout");
         egui::Popup::menu(&r).show(|ui| {
@@ -439,6 +451,8 @@ enum Icon {
     Left,
     Right,
     Camera,
+    Record,
+    Finish,
     Layout,
     Back,
     Home,
@@ -453,6 +467,7 @@ fn tool(ui: &mut Ui, icon: Icon, name: &str) -> egui::Response {
     let (fill, color) = match (r.is_pointer_button_down_on(), r.hovered() || r.has_focus()) {
         (true, _) => (MINT, INK),
         (_, true) => (if red { RED } else { LINE }, if red { INK } else { Color32::WHITE }),
+        _ if matches!(icon, Icon::Finish) => (Color32::TRANSPARENT, RED),
         _ => (Color32::TRANSPARENT, QUIET),
     };
     ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same(7), fill);
@@ -509,6 +524,14 @@ fn draw(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             square(2.5, 7.0, 19.0, 13.0);
             line(&[(8.0, 7.0), (9.5, 4.0), (14.5, 4.0), (16.0, 7.0)]);
             painter.circle_stroke(at(12.0, 13.5), 3.5 * unit, stroke);
+        }
+        Icon::Record | Icon::Finish => {
+            painter.circle_stroke(at(12.0, 12.0), 9.0 * unit, stroke);
+            if matches!(icon, Icon::Record) {
+                painter.circle_filled(at(12.0, 12.0), 4.5 * unit, color);
+            } else {
+                painter.rect_filled(Rect::from_min_max(at(8.0, 8.0), at(16.0, 16.0)), 1, color);
+            }
         }
         Icon::Layout => {
             square(2.5, 4.0, 19.0, 14.0);

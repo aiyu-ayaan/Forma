@@ -10,7 +10,7 @@ Status: early development. The first version runs on Linux with an x86-64 proces
 
 - Lists Google's Android versions and marks the recommended one
 - Downloads the engine and an image with progress, pause, resume and a checksum check, after you accept Google's licence
-- Shows each device in its own window without a title bar, with touch, keyboard and a slim toolbar: close, minimize, power, volume, rotate, screenshot, layout, back, home, recent apps and more
+- Shows each device in its own window without a title bar, with touch, keyboard and a slim toolbar: close, minimize, power, volume, rotate, screenshot, record, layout, back, home, recent apps and more
 - Starts, lists and stops devices from the command line, with the options of Google's `emulator`
 - Runs devices headless, for scripts and AI agents
 - Saves the state of a device when it stops, so the next start continues there; Settings can turn this off
@@ -59,6 +59,8 @@ forma start NAME         # start another device
 forma start --headless   # start it without a window, for scripts and AI agents
 forma list               # show your devices
 forma stop               # save and stop the running device; add its name if several run
+forma screenshot         # save a picture of the screen in your Pictures folder
+forma record             # record a video with sound until Ctrl+C, in your Videos folder
 forma app                # open the window with devices, downloads and settings
 forma --help
 ```
@@ -77,6 +79,8 @@ The command runs as long as the device and prints the engine's messages. Ctrl+C 
 | `-wipe-data` | Deletes all apps and files of the device first. Asks before |
 
 The commands of Google's `emulator` work too: `forma -avd NAME`, `forma @NAME` and `forma -list-avds`. Forma passes every other [option of Google's emulator](https://developer.android.com/studio/run/emulator-commandline) to the engine, for example `-memory 4096`, `-cores 4`, `-gpu host`, `-port 5556` or `-verbose`. It refuses the real webcam.
+
+Screenshots and recordings take `-o FILE` and, if several devices run, the name of the device. `forma record --time-limit 10` finishes by itself. Both commands print the path of the file. The toolbar of the device window has a button for each. Videos are WebM and at most 4 hours long, a limit of Google's engine.
 
 ## Close, minimize, keep running
 

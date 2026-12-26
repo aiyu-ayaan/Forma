@@ -49,6 +49,7 @@ pub struct Running {
     pid: u32,
     grpc_port: u16,
     token: String,
+    dir: PathBuf,
 }
 
 impl Running {
@@ -57,6 +58,64 @@ impl Running {
         announce_dir().is_some_and(|d| d.join(format!("pid_{}.ini", self.pid)).exists())
             && (!cfg!(target_os = "linux") || Path::new(&format!("/proc/{}", self.pid)).exists())
     }
+}
+
+/// The engine writes a recording into the device folder; `NOTE` holds the place where it belongs at the end.
+const VIDEO: &str = "forma-recording.webm";
+const NOTE: &str = "forma-recording.txt";
+
+impl Running {
+    pub fn recording(&self) -> bool {
+        self.dir.join(NOTE).exists()
+    }
+
+    /// Records the screen with its sound as WebM until `finish_recording`, or until the device stops.
+    pub fn record(&self, to: &Path) -> Result<()> {
+        if self.recording() {
+            bail!("{} is already recording", self.name);
+        }
+        let video = self.dir.join(VIDEO);
+        let place = video.to_str().filter(|p| !p.contains(char::is_whitespace));
+        let place = place.context("The engine cannot record while the folder of the device has a space in its name")?;
+        let to = std::path::absolute(to)?;
+        if !to.parent().is_some_and(Path::is_dir) {
+            bail!("There is no folder for {}", to.display());
+        }
+        // Without a limit the engine stops after three minutes. Four hours is the most it takes.
+        if let Some(error) = console(self, &["screenrecord", "start", "--time-limit", "14400", place])? {
+            bail!("The engine refused: {error}");
+        }
+        Ok(fs::write(self.dir.join(NOTE), to.to_str().context("The file name is not readable")?)?)
+    }
+
+    /// Returns where the video is, or nothing when none was recorded.
+    pub fn finish_recording(&self) -> Result<Option<PathBuf>> {
+        if !self.recording() {
+            return Ok(None);
+        }
+        // It refuses when the time limit has already ended the recording; the video is there all the same.
+        console(self, &["screenrecord", "stop"])?;
+        deliver(&self.dir)
+    }
+}
+
+/// Returns the reason when the engine refuses. The console reports that as text, not as an exit code.
+fn console(r: &Running, args: &[&str]) -> Result<Option<String>> {
+    let answer = adb(r, &[&["emu"], args].concat())?;
+    Ok(String::from_utf8_lossy(&answer).lines().find(|l| l.starts_with("KO")).map(String::from))
+}
+
+/// Moves a recording to its place.
+fn deliver(dir: &Path) -> Result<Option<PathBuf>> {
+    let (video, note) = (dir.join(VIDEO), dir.join(NOTE));
+    let Ok(to) = fs::read_to_string(&note).map(PathBuf::from) else { return Ok(None) };
+    // The place may be on another drive, where a rename is not possible.
+    if fs::rename(&video, &to).is_err() {
+        fs::copy(&video, &to).with_context(|| format!("The video stays in {}", video.display()))?;
+        fs::remove_file(&video)?;
+    }
+    fs::remove_file(note)?;
+    Ok(Some(to))
 }
 
 fn announce_dir() -> Option<PathBuf> {
@@ -78,13 +137,15 @@ pub fn running(devices: &[Device]) -> Vec<Running> {
             let pid: u32 = path.file_stem()?.to_str()?.strip_prefix("pid_")?.parse().ok()?;
             let ini = read_ini(&path);
             let name = ini.get("avd.id").or(ini.get("avd.name"))?;
-            devices.iter().find(|d| &d.name == name && ini.get("avd.dir").is_some_and(|p| d.dir == Path::new(p)))?;
+            let ours = |d: &&Device| &d.name == name && ini.get("avd.dir").is_some_and(|p| d.dir == Path::new(p));
+            let device = devices.iter().find(ours)?;
             Some(Running {
                 name: name.clone(),
                 serial: format!("emulator-{}", ini.get("port.serial")?),
                 pid,
                 grpc_port: ini.get("grpc.port")?.parse().ok()?,
                 token: ini.get("grpc.token")?.clone(),
+                dir: device.dir.clone(),
             })
         })
         .filter(Running::alive)
@@ -123,6 +184,8 @@ pub fn start(store: &Store, name: &str, options: &[String]) -> Result<Running> {
     for d in ["platforms", "platform-tools"] {
         fs::create_dir_all(store.sdk_dir().join(d))?;
     }
+    // After a crash a recording can be left over.
+    let _ = deliver(&device.dir);
     if !store.settings.save_state {
         store.forget_state(&device)?;
     }
@@ -300,7 +363,10 @@ impl Control {
     }
 
     pub async fn shut_down(&mut self) -> Result<()> {
-        // The engine always starts as a phone, so Android must not wake up in another layout.
+        let running = self.1.clone();
+        // A failure must not keep the device on; the next start delivers the video.
+        let _ = tokio::task::spawn_blocking(move || running.finish_recording()).await;
+        // The engine always starts as a phone, so Android must not wake up in another layout, and it starts upright.
         let _ = self.set_layout(0).await;
         // Without a saved state the engine stops like a pulled plug, so Android writes its files first.
         let _ = self.shell("sync".into()).await;
@@ -330,6 +396,20 @@ pub fn adb(r: &Running, args: &[&str]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_moves_to_its_place_once() {
+        let dir = std::env::temp_dir().join(format!("forma-video-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(deliver(&dir).unwrap(), None);
+        let to = dir.join("my video.webm");
+        fs::write(dir.join(VIDEO), "video").unwrap();
+        fs::write(dir.join(NOTE), to.to_str().unwrap()).unwrap();
+        assert_eq!(deliver(&dir).unwrap(), Some(to.clone()));
+        assert_eq!(fs::read_to_string(&to).unwrap(), "video");
+        assert_eq!(deliver(&dir).unwrap(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reports_the_line_that_explains_the_failure() {

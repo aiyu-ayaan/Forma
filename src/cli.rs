@@ -1,12 +1,13 @@
 //! The command line. It takes the options of Google's `emulator`: Forma acts on a few and hands the rest to the engine.
 
-use crate::engine::{self, Running};
-use crate::store::Store;
+use crate::engine::{self, Control, Running};
+use crate::store::{Store, capture_file};
 use crate::{APP, TITLE, app, mcp, window};
 use anyhow::{Context, Result, bail};
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 const HELP: &str = "\
@@ -16,6 +17,8 @@ Forma runs Android devices in their own window.
   forma start NAME        start another device
   forma list              show your devices
   forma stop [NAME]       save and stop a device
+  forma screenshot        save a picture of the screen
+  forma record            record a video with sound until Ctrl+C, at most 4 hours
   forma app               open the window with devices, downloads and settings
   forma mcp               let an AI client control Forma
 
@@ -27,6 +30,10 @@ Options for the start:
   --headless              no window, for scripts and AI agents
   --no-snapshot           boot fresh and do not save the state
   --wipe-data             delete all apps and files of the device first; asks before
+
+Options for screenshot and record (a NAME chooses the device if several run):
+  -o FILE                 where to save it; otherwise in your Pictures or Videos folder
+  --time-limit SECONDS    record: finish by itself
 
 Other options:
   --version, --help
@@ -51,8 +58,33 @@ enum Command {
     /// Without a name: the only device that runs.
     Stop(Option<String>),
     Start(Start),
+    Screenshot(Capture),
+    Record(Capture),
     /// Only options for the engine and no device, for example `-accel-check`.
     Engine(Vec<String>),
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Capture {
+    name: Option<String>,
+    file: Option<PathBuf>,
+    seconds: Option<u64>,
+}
+
+fn parse_capture(mut args: impl Iterator<Item = String>) -> Result<Capture> {
+    let mut c = Capture::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-o" => c.file = Some(args.next().context("-o needs a file")?.into()),
+            "-time-limit" => {
+                let seconds = args.next().and_then(|s| s.parse().ok()).filter(|s| *s > 0);
+                c.seconds = Some(seconds.context("--time-limit needs a number of seconds")?);
+            }
+            _ if arg.starts_with('-') || c.name.is_some() => bail!("Unknown option {arg}. See `{APP} --help`"),
+            _ => c.name = Some(arg),
+        }
+    }
+    Ok(c)
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -77,6 +109,14 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         Some("help") => return Ok(Command::Help),
         Some("list") => return Ok(Command::List),
         Some("stop") => return Ok(Command::Stop(args.nth(1))),
+        Some("screenshot") => {
+            let c = parse_capture(args.skip(1))?;
+            if c.seconds.is_some() {
+                bail!("--time-limit is for `record`");
+            }
+            return Ok(Command::Screenshot(c));
+        }
+        Some("record") => return Ok(Command::Record(parse_capture(args.skip(1))?)),
         Some("start") => {
             args.next();
             start.name = args.next_if(|a| !a.starts_with(['-', '@'])).unwrap_or_default();
@@ -138,15 +178,7 @@ pub fn run() -> Result<()> {
         }
         Command::List => print(&Store::open()?.devices().iter().map(|d| format!("{}\n", d.name)).collect::<String>()),
         Command::Stop(name) => {
-            let store = Store::open()?;
-            let running = match name {
-                Some(name) => engine::find(&store, &name)?,
-                None => match &engine::running(&store.devices())[..] {
-                    [] => bail!("No device is running"),
-                    [one] => one.clone(),
-                    _ => bail!("Several devices are running. Use `forma stop NAME`"),
-                },
-            };
+            let running = the_running(name)?;
             eprintln!("Saving and stopping {}", running.name);
             engine::stop(&running)
         }
@@ -155,7 +187,57 @@ pub fn run() -> Result<()> {
             std::process::exit(status.code().unwrap_or(1))
         }
         Command::Start(s) => start(s),
+        Command::Screenshot(c) => {
+            let running = the_running(c.name)?;
+            let file = c.file.unwrap_or_else(|| capture_file(&running.name, "png"));
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            let png = runtime.block_on(async { Control::connect(&running).await?.screenshot().await })?;
+            std::fs::write(&file, png).with_context(|| format!("Cannot write {}", file.display()))?;
+            print(&format!("{}\n", file.display()))
+        }
+        Command::Record(c) => record(c),
     }
+}
+
+fn the_running(name: Option<String>) -> Result<Running> {
+    let store = Store::open()?;
+    if let Some(name) = name {
+        return engine::find(&store, &name);
+    }
+    match &engine::running(&store.devices())[..] {
+        [] => bail!("No device is running"),
+        [one] => Ok(one.clone()),
+        many => {
+            let names: Vec<_> = many.iter().map(|r| r.name.as_str()).collect();
+            bail!("Several devices are running. Add a name: {}", names.join(", "))
+        }
+    }
+}
+
+fn record(c: Capture) -> Result<()> {
+    let running = the_running(c.name)?;
+    let file = c.file.unwrap_or_else(|| capture_file(&running.name, "webm"));
+    if file.extension().is_none_or(|e| e != "webm") {
+        bail!("The video is WebM, so the file name must end in .webm");
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        // Before the start, so an early Ctrl+C cannot leave the recording on.
+        let mut signals = Signals::new()?;
+        running.record(&file)?;
+        eprintln!("Recording {}. Press Ctrl+C to finish", running.name);
+        let limit = tokio::time::sleep(Duration::from_secs(c.seconds.unwrap_or(4 * 3600)));
+        // The window can finish the recording too, and it also ends with the device.
+        let elsewhere = async {
+            while running.recording() && running.alive() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::select! { _ = signals.next() => {}, _ = limit => {}, _ = elsewhere => {} }
+        anyhow::Ok(())
+    })?;
+    running.finish_recording()?;
+    print(&format!("{}\n", file.display()))
 }
 
 /// Unlike `print!` this does not panic when the reader is gone, as in `forma -list-avds | head -1`.
@@ -392,6 +474,9 @@ mod tests {
         assert_eq!(read("-list-avds").unwrap(), Command::List);
         assert_eq!(read("stop one").unwrap(), Command::Stop(Some("one".into())));
         assert_eq!(read("list").unwrap(), Command::List);
+        let capture = Capture { name: Some("one".into()), file: Some("a.webm".into()), seconds: Some(5) };
+        assert_eq!(read("record one -o a.webm --time-limit 5").unwrap(), Command::Record(capture));
+        assert_eq!(read("screenshot").unwrap(), Command::Screenshot(Capture::default()));
         assert_eq!(read("stop").unwrap(), Command::Stop(None));
         let named = Start { name: "one".into(), no_window: true, ..Default::default() };
         assert_eq!(read("start one --headless").unwrap(), Command::Start(named));
@@ -432,7 +517,16 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_run() {
-        for bad in ["begin", "-avd", "-wipe-data -verbose", "@one -camera-back webcam0"] {
+        for bad in [
+            "begin",
+            "record one two",
+            "record --time-limit x",
+            "screenshot -time-limit 5",
+            "screenshot -o",
+            "-avd",
+            "-wipe-data -verbose",
+            "@one -camera-back webcam0",
+        ] {
             assert!(read(bad).is_err(), "{bad:?}");
         }
     }
