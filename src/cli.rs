@@ -4,6 +4,7 @@ use crate::engine::{self, Control, Running};
 use crate::store::{Store, capture_file};
 use crate::{APP, TITLE, app, mcp, window};
 use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::path::Path;
@@ -312,6 +313,20 @@ fn start(mut s: Start) -> Result<()> {
     engine::check_end(&s.name, &store.log_file(&s.name))
 }
 
+/// The file that starts Forma. An AppImage runs from a mount that is gone afterwards, so there it is the AppImage.
+pub fn program() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(outside(exe, std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")))
+}
+
+/// The variables also reach programs that another AppImage starts, so they count only for a program inside the mount.
+fn outside(exe: PathBuf, image: Option<OsString>, mount: Option<OsString>) -> PathBuf {
+    match (image, mount) {
+        (Some(image), Some(mount)) if exe.starts_with(&mount) => image.into(),
+        _ => exe,
+    }
+}
+
 /// Puts `forma` on the PATH and into the app menu at the first start, so no further step is needed.
 /// shortcut: Linux only, the Windows installer has to do this there.
 #[cfg(unix)]
@@ -320,7 +335,7 @@ fn install() -> Result<()> {
     if std::env::var_os("FORMA_CONFIG_DIR").is_some() {
         return Ok(());
     }
-    let exe = std::env::current_exe()?;
+    let exe = program()?;
     // A package brings its own menu entry and command.
     if exe.starts_with("/usr") {
         return Ok(());
@@ -347,13 +362,14 @@ fn menu_entry(data: &Path, exe: &Path) -> Result<()> {
     for f in [&file, &icon] {
         std::fs::create_dir_all(f.parent().expect("both have a folder"))?;
     }
-    std::fs::write(icon, include_bytes!("../assets/logo/kit/icon-512.png"))?;
-    let exe = exe.display();
+    std::fs::write(&icon, include_bytes!("../assets/logo/kit/icon-512.png"))?;
+    // The full path of the icon: a desktop finds a name only after its icon cache was renewed.
+    let (exe, icon) = (exe.display(), icon.display());
     std::fs::write(
         file,
         format!(
             "[Desktop Entry]\nType=Application\nName={TITLE}\nComment=Run Android devices in their own window\n\
-             TryExec={exe}\nExec=\"{exe}\" app\nIcon={APP}\nStartupWMClass={APP}\nCategories=Development;Emulator;\n"
+             TryExec={exe}\nExec=\"{exe}\" app\nIcon={icon}\nStartupWMClass={APP}\nCategories=Development;Emulator;\n"
         ),
     )?;
     Ok(())
@@ -544,6 +560,23 @@ mod tests {
         std::fs::write(dir.join(APP), "foreign").unwrap();
         link(&dir, &exe).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join(APP)).unwrap(), "foreign");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installs_the_appimage_and_not_its_mount() {
+        let find = |exe: &str| outside(exe.into(), Some("/home/a/Forma.AppImage".into()), Some("/tmp/.mount_F".into()));
+        assert_eq!(find("/tmp/.mount_F/usr/bin/forma"), Path::new("/home/a/Forma.AppImage"));
+        assert_eq!(find("/home/a/forma"), Path::new("/home/a/forma"), "started by another AppImage");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn menu_entry_names_an_icon_that_exists() {
+        let root = std::env::temp_dir().join(format!("forma-menu-{}", std::process::id()));
+        menu_entry(&root, Path::new("/opt/forma")).unwrap();
+        let entry = crate::store::read_ini(&root.join(format!("applications/{APP}.desktop")));
+        assert!(Path::new(&entry["Icon"]).is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 

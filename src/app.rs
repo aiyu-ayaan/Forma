@@ -575,7 +575,7 @@ impl App {
 
         group(ui, "AI clients");
         row(ui, "MCP server", "Lets an AI client on this computer start and control devices.", |ui, _| {
-            let exe = std::env::current_exe().map_or("forma".into(), |p| p.display().to_string());
+            let exe = crate::cli::program().map_or("forma".into(), |p| p.display().to_string());
             let command = format!("{exe} mcp");
             Frame::new().fill(PANEL).corner_radius(8).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
