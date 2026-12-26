@@ -36,6 +36,8 @@ struct Disk {
     running: Vec<Running>,
     delete_requests: Vec<String>,
     free: Option<u64>,
+    /// Free space for device data. `None`: the folder or its drive is not there.
+    devices_free: Option<u64>,
 }
 
 #[derive(Default)]
@@ -134,6 +136,58 @@ fn card<R>(ui: &mut Ui, highlight: bool, content: impl FnOnce(&mut Ui) -> R) -> 
         .inner
 }
 
+/// Starts a group of settings.
+fn group(ui: &mut Ui, title: &str) {
+    ui.add_space(14.0);
+    ui.label(RichText::new(title).size(15.0).color(MINT));
+    ui.separator();
+}
+
+/// One setting: what it is on the left, its control on the right, or below when the window is narrow.
+fn row(ui: &mut Ui, name: &str, hint: &str, control: impl FnOnce(&mut Ui, egui::Id)) {
+    const NAMES: f32 = 210.0;
+    let about = |ui: &mut Ui| {
+        let label = ui.label(RichText::new(name).strong());
+        ui.label(quiet(hint).small());
+        label.id
+    };
+    ui.add_space(6.0);
+    if ui.available_width() < 2.2 * NAMES {
+        let label = about(ui);
+        control(ui, label);
+    } else {
+        ui.horizontal_top(|ui| {
+            let label = ui
+                .vertical(|ui| {
+                    ui.set_width(NAMES);
+                    about(ui)
+                })
+                .inner;
+            ui.add_space(12.0);
+            ui.vertical(|ui| control(ui, label));
+        });
+    }
+    ui.add_space(6.0);
+}
+
+fn path_field(ui: &mut Ui, value: &mut String, hint: &str) -> egui::Response {
+    ui.add(
+        egui::TextEdit::singleline(value).hint_text(hint).margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY),
+    )
+}
+
+/// Options side by side, of which one counts.
+fn choice<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
+    Frame::new().fill(PANEL).corner_radius(10).inner_margin(3).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (option, name) in options {
+                ui.selectable_value(value, *option, *name);
+            }
+        });
+    });
+}
+
 impl App {
     fn new(ctx: &egui::Context, store: Store) -> std::io::Result<Self> {
         style(ctx);
@@ -195,6 +249,7 @@ impl App {
                     running: engine::running(&devices),
                     devices,
                     free: fs4::available_space(&store.settings.images_dir).ok(),
+                    devices_free: fs4::available_space(&store.settings.devices_dir).ok(),
                 };
                 *shared.disk.lock().unwrap() = disk;
                 ctx.request_repaint();
@@ -424,106 +479,137 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
+        ui.set_max_width(ui.available_width().min(780.0));
         ui.heading("Settings");
-        card(ui, false, |ui| {
-            for (name, hint, value) in [
-                (
-                    "Folder for Android images",
-                    "The engine and the images. New downloads go here.",
-                    &mut self.images_dir,
-                ),
-                (
-                    "Folder for device data",
-                    "Apps and files of new devices. Existing devices stay where they are.",
-                    &mut self.devices_dir,
-                ),
-            ] {
-                let label = ui.label(RichText::new(name).strong());
-                ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY)).labelled_by(label.id);
-                ui.label(quiet(hint).small());
-                ui.add_space(8.0);
-            }
-            if ui.add(primary("Save")).clicked() {
-                let dirs = [&self.images_dir, &self.devices_dir].map(|d| std::path::PathBuf::from(d.trim()));
-                if dirs.iter().any(|d| !d.is_absolute()) {
-                    self.say("Enter a full path for both folders");
+
+        group(ui, "Storage");
+        let disk = self.shared.disk.lock().unwrap().clone();
+        let saved = {
+            let store = self.store.lock().unwrap();
+            [&store.settings.images_dir, &store.settings.devices_dir].map(|d| d.display().to_string())
+        };
+        for (name, hint, value, saved, free) in [
+            (
+                "Android images",
+                "The engine and every version you download.",
+                &mut self.images_dir,
+                &saved[0],
+                disk.free,
+            ),
+            (
+                "Device data",
+                "Apps and files of new devices. Existing devices stay where they are.",
+                &mut self.devices_dir,
+                &saved[1],
+                disk.devices_free,
+            ),
+        ] {
+            row(ui, name, hint, |ui, label| {
+                path_field(ui, value, "Full path of a folder").labelled_by(label);
+                if value != saved {
+                    ui.label(quiet("Not saved yet").small());
+                } else if let Some(free) = free {
+                    ui.label(quiet(format!("{} free on this drive", human(free))).small());
                 } else {
-                    let mut store = self.store.lock().unwrap();
-                    [store.settings.images_dir, store.settings.devices_dir] = dirs;
-                    let result = store.save();
-                    drop(store);
-                    self.say(match result {
-                        Ok(()) => "Saved".into(),
-                        Err(e) => format!("{e:#}"),
-                    });
+                    ui.label(quiet("Not there yet. If it is on another drive, connect that drive first.").small());
                 }
-            }
-        });
-        card(ui, false, |ui| {
-            let label = ui.label(RichText::new("Find images and devices").strong());
-            ui.add(
-                egui::TextEdit::singleline(&mut self.scan_dir)
-                    .hint_text("A folder of another Forma setup or an Android SDK")
-                    .desired_width(f32::INFINITY),
-            )
-            .labelled_by(label.id);
-            ui.label(quiet("Adds what is already there. Nothing is copied or downloaded.").small());
-            if ui.button("Scan").clicked() {
-                let folder = std::path::PathBuf::from(self.scan_dir.trim());
-                if folder.is_absolute() {
-                    let shared = self.shared.clone();
-                    self.background(move |store| {
-                        let found = store.scan(&folder)?;
-                        let text = if found.is_empty() { "Nothing new".into() } else { found.join("\n") };
-                        *shared.message.lock().unwrap() = Some(text);
-                        Ok(())
-                    });
-                } else {
-                    self.say("Enter the full path of the folder");
+            });
+        }
+        if [&self.images_dir, &self.devices_dir] != [&saved[0], &saved[1]] {
+            row(ui, "", "", |ui, _| {
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Save folders")).clicked() {
+                        self.save_folders();
+                    }
+                    if ui.button("Undo").clicked() {
+                        [self.images_dir, self.devices_dir] = saved;
+                    }
+                });
+            });
+        }
+        row(
+            ui,
+            "Files you already have",
+            "Finds images and devices in a folder of Forma or an Android SDK. Nothing is copied.",
+            |ui, label| {
+                path_field(ui, &mut self.scan_dir, "Full path of a folder").labelled_by(label);
+                if ui.add_enabled(!self.scan_dir.trim().is_empty(), Button::new("Scan folder")).clicked() {
+                    self.scan();
                 }
-            }
-        });
-        card(ui, false, |ui| {
-            let mut store = self.store.lock().unwrap();
-            let text = RichText::new("Quick boot: save the state when a device stops").strong();
-            if ui.checkbox(&mut store.settings.save_state, text).changed()
-                && let Err(e) = store.save()
-            {
-                self.say(format!("{e:#}"));
-            }
+            },
+        );
+
+        group(ui, "Devices");
+        let mut store = self.store.lock().unwrap();
+        let before = (store.settings.save_state, store.settings.sound);
+        row(ui, "Next start", "Your apps and files stay either way.", |ui, _| {
+            let quick = &mut store.settings.save_state;
+            choice(ui, quick, &[(true, "Quick boot"), (false, "Cold boot")]);
             ui.label(
-                quiet("On: the next start is fast and open apps continue where they were. Off: Android always boots fresh. Your apps and files stay either way. Counts from the next start.")
-                    .small(),
+                quiet(if *quick {
+                    "Saves the state when a device stops, so open apps continue where they were."
+                } else {
+                    "Saves no state. Android boots fresh every time, which takes longer."
+                })
+                .small(),
             );
         });
-        card(ui, false, |ui| {
-            ui.label(RichText::new("Sound of a device on this computer").strong());
-            let mut store = self.store.lock().unwrap();
-            ui.horizontal(|ui| {
-                let sound = &mut store.settings.sound;
-                let before = *sound;
-                ui.radio_value(sound, Sound::Window, "Only with a window");
-                ui.radio_value(sound, Sound::Always, "Always, also headless");
-                ui.radio_value(sound, Sound::Never, "Never");
-                if *sound != before
-                    && let Err(e) = store.save()
-                {
-                    self.say(format!("{e:#}"));
-                }
-            });
-            ui.label(quiet("Counts from the next start of a device.").small());
+        row(ui, "Sound on this computer", "Changes count from the next start of a device.", |ui, _| {
+            let sound = &mut store.settings.sound;
+            choice(ui, sound, &[(Sound::Window, "With a window"), (Sound::Always, "Always"), (Sound::Never, "Never")]);
+            ui.label(
+                quiet(match sound {
+                    Sound::Window => "You hear devices that have a window. Headless devices stay silent.",
+                    Sound::Always => "You hear headless devices too.",
+                    Sound::Never => "No device makes a sound here.",
+                })
+                .small(),
+            );
         });
-        card(ui, false, |ui| {
-            ui.label(RichText::new("Control Forma from an AI client").strong());
-            ui.label(quiet("Add this command as an MCP server. It works on this computer only."));
+        if before != (store.settings.save_state, store.settings.sound)
+            && let Err(e) = store.save()
+        {
+            self.say(format!("{e:#}"));
+        }
+        drop(store);
+
+        group(ui, "AI clients");
+        row(ui, "MCP server", "Lets an AI client on this computer start and control devices.", |ui, _| {
             let exe = std::env::current_exe().map_or("forma".into(), |p| p.display().to_string());
             let command = format!("{exe} mcp");
-            ui.horizontal(|ui| {
+            Frame::new().fill(PANEL).corner_radius(8).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.monospace(&command);
-                if ui.small_button("Copy").clicked() {
-                    ui.ctx().copy_text(command.clone());
-                }
             });
+            if ui.button("Copy command").clicked() {
+                ui.ctx().copy_text(command);
+            }
+        });
+    }
+
+    fn save_folders(&self) {
+        let dirs = [&self.images_dir, &self.devices_dir].map(|d| std::path::PathBuf::from(d.trim()));
+        if dirs.iter().any(|d| !d.is_absolute()) {
+            return self.say("Enter a full path for both folders");
+        }
+        let mut store = self.store.lock().unwrap();
+        [store.settings.images_dir, store.settings.devices_dir] = dirs;
+        let result = store.save();
+        drop(store);
+        self.say(result.map_or_else(|e| format!("{e:#}"), |()| "Folders saved".into()));
+    }
+
+    fn scan(&self) {
+        let folder = std::path::PathBuf::from(self.scan_dir.trim());
+        if !folder.is_absolute() {
+            return self.say("Enter the full path of the folder");
+        }
+        let shared = self.shared.clone();
+        self.background(move |store| {
+            let found = store.scan(&folder)?;
+            let text = if found.is_empty() { "Nothing new".into() } else { found.join("\n") };
+            *shared.message.lock().unwrap() = Some(text);
+            Ok(())
         });
     }
 
