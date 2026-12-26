@@ -21,6 +21,9 @@ pub enum Action {
     Layout(usize),
     /// Quarter turns to the left; negative turns to the right.
     Rotate(i32),
+    Pose([f32; 3]),
+    Copy(String),
+    Paste,
     Screenshot(PathBuf),
     Stop,
 }
@@ -41,6 +44,8 @@ pub struct View {
     pub shown: bool,
     pub message: Option<String>,
     pub closed: bool,
+    /// Text from the clipboard of the device, after `Paste`.
+    pub clipboard: Option<String>,
 }
 
 impl View {
@@ -155,8 +160,8 @@ async fn input(running: Running, view: Arc<Mutex<View>>, ctx: Context, mut actio
         let limit = if matches!(action, Action::Stop) { 120 } else { 10 };
         if let Err(e) = in_time(limit, act(&mut control, action, &view, &mut quarter)).await {
             view.lock().unwrap().message = Some(format!("{e:#}"));
-            ctx.request_repaint();
         }
+        ctx.request_repaint();
     }
 }
 
@@ -207,6 +212,16 @@ async fn act(control: &mut Control, action: Action, view: &Mutex<View>, quarter:
             // A device from a saved state can already be turned.
             let held = quarter.unwrap_or_else(|| view.lock().unwrap().held);
             control.rotate(quarter.insert((held + turn).rem_euclid(4)).to_owned()).await
+        }
+        Action::Pose(degrees) => {
+            *quarter = None;
+            control.pose(degrees).await
+        }
+        Action::Copy(text) => control.copy(text).await,
+        Action::Paste => {
+            let text = control.paste().await?;
+            view.lock().unwrap().clipboard = Some(text);
+            Ok(())
         }
         Action::Screenshot(path) => {
             let png = control.screenshot().await?;

@@ -2,6 +2,7 @@
 //! Every device window is its own process, so one device never holds up another.
 
 use crate::app::{CARD, INK, LINE, MINT, PANEL, QUIET, RED, style};
+use crate::controls::{Controls, Request};
 use crate::engine::{self, LAYOUTS, Running};
 use crate::screen::{Action, Session};
 use crate::store::{Store, capture_file};
@@ -48,6 +49,7 @@ struct Window {
     size: Vec2,
     pulled: Option<Instant>,
     layout: usize,
+    controls: Option<Controls>,
     error: Option<String>,
     notice: Option<(String, Instant)>,
     /// The device is saving and stopping; the window closes after that.
@@ -120,6 +122,7 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
                 size: Vec2::ZERO,
                 pulled: None,
                 layout: 0,
+                controls: None,
                 error: None,
                 notice: None,
                 stopping: false,
@@ -442,6 +445,11 @@ impl Window {
             if let Some(s) = &self.session {
                 ui.label(RichText::new(format!("{} · {}", self.name, s.running.serial)).color(QUIET).small());
             }
+            if let Some(s) = &self.session
+                && ui.button("Extended controls").on_hover_text("Calls, messages, battery, sensors and more").clicked()
+            {
+                self.controls = Some(Controls::new(ui.ctx(), s.running.clone()));
+            }
             if ui.button("Devices and settings").clicked()
                 && let Err(e) = open_manager()
             {
@@ -486,6 +494,27 @@ impl Window {
         painter.galley(place.min + vec2(12.0, 7.0), text, Color32::WHITE);
     }
 
+    fn extended(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.session.as_ref().filter(|_| self.ending.is_none()) else {
+            self.controls = None;
+            return;
+        };
+        let Some(controls) = &mut self.controls else { return };
+        if let Some(text) = session.view.lock().unwrap().clipboard.take() {
+            controls.clipboard = text;
+        }
+        let (open, request) = controls.show(ctx);
+        match request {
+            Request::None => {}
+            Request::Pose(degrees) => self.send(Action::Pose(degrees)),
+            Request::Copy(text) => self.send(Action::Copy(text)),
+            Request::Paste => self.send(Action::Paste),
+        }
+        if !open {
+            self.controls = None;
+        }
+    }
+
     fn install_dropped(&mut self, ctx: &egui::Context) {
         let Some(session) = &self.session else { return };
         for file in ctx.input(|i| i.raw.dropped_files.clone()) {
@@ -525,6 +554,7 @@ impl eframe::App for Window {
         self.toolbar(ui, Rect::from_min_size(pos2(body.right() + GAP, all.top()), BAR));
         self.outline(ui, all, body);
         self.install_dropped(&ctx);
+        self.extended(&ctx);
     }
 }
 

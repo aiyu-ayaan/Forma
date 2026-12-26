@@ -50,7 +50,8 @@ pub struct Running {
     pid: u32,
     grpc_port: u16,
     token: String,
-    dir: PathBuf,
+    /// Folder of the device.
+    pub dir: PathBuf,
 }
 
 impl Running {
@@ -83,9 +84,7 @@ impl Running {
             bail!("There is no folder for {}", to.display());
         }
         // Without a limit the engine stops after three minutes. Four hours is the most it takes.
-        if let Some(error) = console(self, &["screenrecord", "start", "--time-limit", "14400", place])? {
-            bail!("The engine refused: {error}");
-        }
+        emu(self, &["screenrecord", "start", "--time-limit", "14400", place])?;
         Ok(fs::write(self.dir.join(NOTE), to.to_str().context("The file name is not readable")?)?)
     }
 
@@ -95,15 +94,19 @@ impl Running {
             return Ok(None);
         }
         // It refuses when the time limit has already ended the recording; the video is there all the same.
-        console(self, &["screenrecord", "stop"])?;
+        adb(self, &["emu", "screenrecord", "stop"])?;
         deliver(&self.dir)
     }
 }
 
-/// Returns the reason when the engine refuses. The console reports that as text, not as an exit code.
-fn console(r: &Running, args: &[&str]) -> Result<Option<String>> {
-    let answer = adb(r, &[&["emu"], args].concat())?;
-    Ok(String::from_utf8_lossy(&answer).lines().find(|l| l.starts_with("KO")).map(String::from))
+/// A command for the engine's console, for example `gsm call 5551234`. Returns its answer.
+pub fn emu(r: &Running, args: &[&str]) -> Result<String> {
+    let answer = String::from_utf8_lossy(&adb(r, &[&["emu"], args].concat())?).into_owned();
+    // The console reports an error as text, not as an exit code.
+    match answer.lines().find_map(|l| l.strip_prefix("KO")) {
+        Some(error) => bail!("The engine refused: {}", error.trim_start_matches(':').trim()),
+        None => Ok(answer),
+    }
 }
 
 /// Moves a recording to its place.
@@ -193,6 +196,7 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
     if !device.dir.join("config.ini").is_file() {
         bail!("The data of {name} is missing. Is the drive with {} connected?", device.dir.display());
     }
+    store.add_modem(&device)?;
     let mut command = command(store)?;
     // The engine refuses a folder without these two.
     for d in ["platforms", "platform-tools"] {
@@ -412,13 +416,27 @@ impl Control {
 
     /// Turns the device; `quarter` counts quarter turns to the left.
     pub async fn rotate(&mut self, quarter: i32) -> Result<()> {
+        self.pose([0.0, 0.0, [0.0, 90.0, 180.0, -90.0][quarter as usize % 4]]).await
+    }
+
+    /// Degrees around the three axes.
+    pub async fn pose(&mut self, degrees: [f32; 3]) -> Result<()> {
         let value = api::PhysicalModelValue {
             target: api::physical_model_value::PhysicalType::Rotation as i32,
-            value: Some(api::ParameterValue { data: vec![0.0, 0.0, [0.0, 90.0, 180.0, -90.0][quarter as usize % 4]] }),
+            value: Some(api::ParameterValue { data: degrees.to_vec() }),
             ..Default::default()
         };
         self.0.set_physical_model(value).await?;
         Ok(())
+    }
+
+    pub async fn copy(&mut self, text: String) -> Result<()> {
+        self.0.set_clipboard(api::ClipData { text }).await?;
+        Ok(())
+    }
+
+    pub async fn paste(&mut self) -> Result<String> {
+        Ok(self.0.get_clipboard(()).await?.into_inner().text)
     }
 
     pub async fn shut_down(&mut self) -> Result<()> {

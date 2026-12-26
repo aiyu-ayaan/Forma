@@ -1,6 +1,7 @@
 mod app;
 mod catalog;
 mod cli;
+mod controls;
 mod download;
 mod engine;
 mod mcp;

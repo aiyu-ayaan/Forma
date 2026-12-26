@@ -198,14 +198,14 @@ impl Store {
         fs::create_dir_all(&dir).with_context(|| format!("Cannot write to {}", dir.display()))?;
         fs::create_dir_all(self.avd_home())?;
         let arch = if abi == "arm64-v8a" { "arm64" } else { abi };
-        // No calls, no GPS and never the real webcam: decisions of the owner.
+        // Never the real webcam: a decision of the owner.
         fs::write(
             dir.join("config.ini"),
             format!(
                 "AvdId={name}\navd.ini.displayname={name}\nabi.type={abi}\nhw.cpu.arch={arch}\nhw.cpu.ncore=4\n\
                  hw.ramSize=3072\nvm.heapSize=512\ndisk.dataPartition.size=8G\nhw.gpu.enabled=yes\nhw.gpu.mode=auto\n\
-                 hw.keyboard=yes\nhw.mainKeys=no\nhw.camera.back=emulated\nhw.camera.front=emulated\nhw.gps=no\n\
-                 hw.gsmModem=no\nhw.audioInput=no\nhw.initialOrientation=portrait\nhw.device.name=resizable\n\
+                 hw.keyboard=yes\nhw.mainKeys=no\nhw.camera.back=emulated\nhw.camera.front=emulated\nhw.gps=yes\n\
+                 hw.gsmModem=yes\nhw.audioInput=no\nhw.initialOrientation=portrait\nhw.device.name=resizable\n\
                  hw.device.manufacturer=Generic\nhw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n\
                  hw.resizable.configs=phone-0-1080-2400-420, foldable-1-2208-1840-420, tablet-2-1920-1200-240\n\
                  image.sysdir.1=system-images/{target}/{tag}/{abi}/\ntag.id={tag}\nPlayStore.enabled={}\n\
@@ -305,6 +305,14 @@ impl Store {
         }
     }
 
+    /// Devices of the first versions have no modem and no GPS, so calls and places do not reach them.
+    pub fn add_modem(&self, device: &Device) -> Result<()> {
+        let file = device.dir.join("config.ini");
+        let old = fs::read_to_string(&file)?;
+        let new = old.replace("hw.gsmModem=no", "hw.gsmModem=yes").replace("hw.gps=no", "hw.gps=yes");
+        if new == old { Ok(()) } else { write_atomic(&file, &new) }
+    }
+
     /// Asks the user, in the app, to allow deleting a device. Used by the MCP server.
     pub fn request_delete(&self, name: &str) -> Result<()> {
         self.device(name)?;
@@ -330,7 +338,7 @@ pub fn capture_file(device: &str, extension: &str) -> PathBuf {
     folder.join(format!("{device}-{seconds}.{extension}"))
 }
 
-fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 40
         && !name.starts_with(['-', '.'])
@@ -402,6 +410,11 @@ mod tests {
         assert!(s.create_device("ONE", IMAGE).is_err());
         assert_eq!(s.devices(), vec![d.clone()]);
         assert_eq!(read_ini(&d.dir.join("config.ini"))["hw.camera.back"], "emulated");
+        let file = d.dir.join("config.ini");
+        let new = fs::read_to_string(&file).unwrap();
+        fs::write(&file, new.replace("hw.gsmModem=yes", "hw.gsmModem=no")).unwrap();
+        s.add_modem(&d).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), new);
         let (mut s, two) = (s, "two".to_string());
         s.create_device(&two, IMAGE).unwrap();
         assert_eq!(s.default_device(), Some(d.clone()), "the first one without a choice");

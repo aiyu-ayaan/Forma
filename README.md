@@ -11,6 +11,7 @@ Status: early development. The first version runs on Linux with an x86-64 proces
 - Lists Google's Android versions and marks the recommended one
 - Downloads the engine and an image with progress, pause, resume and a checksum check, after you accept Google's licence
 - Shows each device in its own window without a title bar, with touch, keyboard and a slim toolbar: close, minimize, power, volume, rotate, screenshot, record, layout, back, home, recent apps and more
+- **More > Extended controls** simulates calls, text messages, signal and network speed, battery, fingerprint, sensors, tilt, location, snapshots and the clipboard. Devices made by an earlier version get a modem and GPS at their next start, which is a full boot once
 - Starts, lists and stops devices from the command line, with the options of Google's `emulator`
 - Runs devices headless, for scripts and AI agents
 - Saves the state of a device when it stops, so the next start continues there; Settings can turn this off
