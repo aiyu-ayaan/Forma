@@ -9,6 +9,7 @@ repository = "https://github.com/aiyu-ayaan/Forma"
 [dependencies]
 anyhow = "1"
 directories = "6"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wayland", "wgpu", "x11"] }
 fs4 = "1"
 rmcp = { version = "3", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 roxmltree = "0.21"
