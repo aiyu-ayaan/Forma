@@ -287,10 +287,15 @@ impl Server {
     /// Read the newest lines of logcat from a running device.
     #[tool(annotations(read_only_hint = true))]
     async fn read_logs(&self, Parameters(p): Parameters<ReadLogs>) -> Result<String, String> {
-        let mut args: Vec<String> = vec!["logcat".into(), "-d".into()];
-        args.extend(["-t".into(), p.lines.unwrap_or(200).to_string()]);
-        args.extend(p.filter.iter().flat_map(|f| f.split_whitespace()).map(String::from));
-        self.adb(&p.device, args).await.map_err(|e| format!("{e:#}"))
+        let filter: Vec<&str> = p.filter.iter().flat_map(|f| f.split_whitespace()).collect();
+        if !filter.iter().all(|f| is_log_filter(f)) {
+            return Err("A filter looks like `MyApp:D *:S`".into());
+        }
+        let args = ["logcat", "-d"].into_iter().chain(filter).map(String::from).collect();
+        let log = self.adb(&p.device, args).await.map_err(|e| format!("{e:#}"))?;
+        // `logcat -t` counts lines before it filters, so the newest lines are taken here.
+        let lines: Vec<&str> = log.lines().collect();
+        Ok(lines[lines.len().saturating_sub(p.lines.unwrap_or(200) as usize)..].join("\n"))
     }
 
     /// Ask the user to delete a device with all its data. Nothing is deleted until the user clicks Delete in Forma.
@@ -315,4 +320,18 @@ impl ServerHandler for Server {
 pub async fn run() -> Result<()> {
     Server::default().serve(rmcp::transport::stdio()).await?.waiting().await?;
     Ok(())
+}
+
+/// The device's shell reads the filter, so only plain `Tag:Level` words may reach it.
+fn is_log_filter(word: &str) -> bool {
+    !word.starts_with('-') && word.chars().all(|c| c.is_alphanumeric() || "_.:*-".contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn log_filter_takes_only_tags() {
+        assert!("MyApp:D *:S com.example.app:V".split(' ').all(super::is_log_filter));
+        assert!(!["-c", ";reboot", "$(id)", "a|b"].into_iter().any(super::is_log_filter));
+    }
 }
