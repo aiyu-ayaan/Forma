@@ -35,7 +35,7 @@ so one device tests all of them.
 
 Several devices can run at once. Each one uses about 4 GB of memory. After the start use adb with the returned \
 adb_serial, or the tools install_apk, screenshot, tap_swipe_type and read_logs. The same from a shell: \
-`forma -list-avds`, `forma -avd NAME -headless`, `forma stop NAME`; see `forma -help`.
+`forma list`, `forma start NAME --headless`, `forma stop NAME`; see `forma --help`.
 
 Deleting a device always needs a click by the user in Forma. Stop only the devices that you started.";
 

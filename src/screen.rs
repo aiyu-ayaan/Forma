@@ -105,7 +105,7 @@ async fn picture(running: Running, view: Arc<Mutex<View>>, ctx: Context) {
     v.closed = true;
     // An engine that stops cuts the stream; that is no error once pictures have arrived.
     v.message = Some(match result {
-        Err(e) if !v.shown => format!("The screen of {} could not open: {e:#}", running.name),
+        Err(_) if !v.shown => format!("{} stopped before its screen could open. Start it again", running.name),
         _ => format!("{} stopped", running.name),
     });
     ctx.request_repaint();

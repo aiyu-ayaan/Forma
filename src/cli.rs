@@ -5,44 +5,51 @@ use crate::store::Store;
 use crate::{app, mcp, window};
 use anyhow::{Context, Result, bail};
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::path::Path;
 use std::time::Duration;
 
 const HELP: &str = "\
 Forma runs Android devices in their own window.
 
-Usage:
-  forma                       open the list of devices and settings
-  forma -avd NAME [options]   start a device and open its window
-  forma @NAME [options]       the same, shorter
-  forma -list-avds            list the devices
-  forma stop NAME             save the state of a device and stop it
-  forma mcp                   run the MCP server on standard input and output
+  forma                   start your default device
+  forma start NAME        start another device
+  forma list              show your devices
+  forma stop [NAME]       save and stop a device
+  forma app               open the window with devices, downloads and settings
+  forma mcp               let an AI client control Forma
 
 The command runs as long as the device. Ctrl+C saves the state and stops the device.
-A second Ctrl+C returns at once and lets the engine finish alone.
+Press it again to return at once and let the device finish alone.
 
-Options:
-  -headless, -no-window       start without a window, for scripts and AI agents
-  -no-snapshot                boot fresh and do not save the state
-  -no-snapshot-load           boot fresh, but save the state at the end
-  -no-snapshot-save           drop everything that changes in this run
-  -wipe-data                  delete all apps and files of the device first; asks before
-  -version                    print the versions of Forma and of the engine
-  -help                       print this text
+Options for the start:
+  --window                show the device in a window (default); also for one that runs headless
+  --headless              no window, for scripts and AI agents
+  --no-snapshot           boot fresh and do not save the state
+  --wipe-data             delete all apps and files of the device first; asks before
 
-Every other option goes to Google's emulator engine as it is, for example
-  -memory 4096   -cores 4   -gpu host   -port 5556   -dns-server 1.1.1.1   -verbose
-See https://developer.android.com/studio/run/emulator-commandline or `forma -help-all`.
+Other options:
+  --version, --help
+
+Environment:
+  FORMA_DEVICE=NAME       the device that `forma` starts, instead of the default one
+
+The options of Google's `emulator` work too: -avd NAME, @NAME, -list-avds, -no-window, -no-snapshot-load,
+-no-snapshot-save, -memory 4096, -cores 4, -gpu host, -port 5556, -verbose and the rest.
+`forma -help-all` lists them.
 ";
 
 #[derive(Debug, PartialEq)]
 enum Command {
+    /// No argument at all.
+    Plain,
     Manager,
     Mcp,
     Help,
     Version,
     List,
-    Stop(String),
+    /// Without a name: the only device that runs.
+    Stop(Option<String>),
     Start(Start),
     /// Only options for the engine and no device, for example `-accel-check`.
     Engine(Vec<String>),
@@ -50,6 +57,7 @@ enum Command {
 
 #[derive(Debug, Default, PartialEq)]
 struct Start {
+    /// Empty for the default device.
     name: String,
     no_window: bool,
     no_snapshot: bool,
@@ -58,22 +66,32 @@ struct Start {
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
-    let mut args = args.into_iter().peekable();
+    // The emulator uses one dash, most other programs use two.
+    let one_dash = |a: String| if a.starts_with("--") { a[1..].to_string() } else { a };
+    let mut args = args.into_iter().map(one_dash).peekable();
+    let mut start = Start::default();
     match args.peek().map(String::as_str) {
-        None => return Ok(Command::Manager),
+        None => return Ok(Command::Plain),
+        Some("app") => return Ok(Command::Manager),
         Some("mcp") => return Ok(Command::Mcp),
-        Some("stop") => return Ok(Command::Stop(args.nth(1).context("Which device? Use `forma stop NAME`")?)),
+        Some("help") => return Ok(Command::Help),
+        Some("list") => return Ok(Command::List),
+        Some("stop") => return Ok(Command::Stop(args.nth(1))),
+        Some("start") => {
+            args.next();
+            start.name = args.next_if(|a| !a.starts_with(['-', '@'])).unwrap_or_default();
+        }
         Some(word) if !word.starts_with(['-', '@']) => bail!("Unknown command {word}. See `forma -help`"),
         _ => {}
     }
-    let mut start = Start::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "-help" | "--help" | "-h" => return Ok(Command::Help),
-            "-version" | "--version" => return Ok(Command::Version),
+            "-help" | "-h" => return Ok(Command::Help),
+            "-version" => return Ok(Command::Version),
             "-list-avds" => return Ok(Command::List),
             "-avd" => start.name = args.next().context("-avd needs the name of a device")?,
             "-no-window" | "-headless" => start.no_window = true,
+            "-window" => start.no_window = false,
             "-no-snapshot" => start.no_snapshot = true,
             "-wipe-data" => start.wipe = true,
             "-qemu" => {
@@ -92,15 +110,26 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     if !start.name.is_empty() {
         return Ok(Command::Start(start));
     }
-    if start.engine.is_empty() || start.wipe {
-        bail!("Which device? Use `forma -avd NAME`. `forma -list-avds` shows the names");
+    if start.wipe {
+        bail!("Which device? -wipe-data needs `-avd NAME`");
+    }
+    if start.engine.is_empty() || start.no_window || start.no_snapshot {
+        return Ok(Command::Start(start));
     }
     Ok(Command::Engine(start.engine))
 }
 
 pub fn run() -> Result<()> {
     match parse(std::env::args().skip(1))? {
-        Command::Manager => app::run(),
+        Command::Plain => {
+            // A double click has no terminal, and without a device there is nothing to start.
+            if std::io::stdin().is_terminal() && Store::open()?.default_device().is_some() {
+                start(Start::default())
+            } else {
+                manager()
+            }
+        }
+        Command::Manager => manager(),
         Command::Mcp => mcp::run(),
         Command::Help => print(HELP),
         Command::Version => {
@@ -109,8 +138,16 @@ pub fn run() -> Result<()> {
         }
         Command::List => print(&Store::open()?.devices().iter().map(|d| format!("{}\n", d.name)).collect::<String>()),
         Command::Stop(name) => {
-            let running = engine::find(&Store::open()?, &name)?;
-            eprintln!("Stopping {name}");
+            let store = Store::open()?;
+            let running = match name {
+                Some(name) => engine::find(&store, &name)?,
+                None => match &engine::running(&store.devices())[..] {
+                    [] => bail!("No device is running"),
+                    [one] => one.clone(),
+                    _ => bail!("Several devices are running. Use `forma stop NAME`"),
+                },
+            };
+            eprintln!("Saving and stopping {}", running.name);
             engine::stop(&running)
         }
         Command::Engine(args) => {
@@ -127,8 +164,21 @@ fn print(text: &str) -> Result<()> {
     Ok(())
 }
 
+fn manager() -> Result<()> {
+    if let Err(e) = install() {
+        eprintln!("The command and the menu entry could not be installed: {e:#}");
+    }
+    app::run()
+}
+
 fn start(mut s: Start) -> Result<()> {
     let mut store = Store::open()?;
+    if s.name.is_empty() {
+        s.name = std::env::var("FORMA_DEVICE").unwrap_or_default();
+    }
+    if s.name.is_empty() {
+        s.name = store.default_device().context("There is no device yet. Create one with `forma app`")?.name;
+    }
     store.device(&s.name)?;
     if engine::find(&store, &s.name).is_ok() {
         if s.no_window {
@@ -154,31 +204,57 @@ fn start(mut s: Start) -> Result<()> {
     Ok(())
 }
 
-/// Puts `forma` on the PATH when the app starts, so the command is there without a further step.
+/// Puts `forma` on the PATH and into the app menu at the first start, so no further step is needed.
 /// shortcut: Linux only, the Windows installer has to do this there.
 #[cfg(unix)]
-pub fn install() -> Result<()> {
+fn install() -> Result<()> {
     // A second setup, for example a test, must not take over the command.
     if std::env::var_os("FORMA_CONFIG_DIR").is_some() {
         return Ok(());
     }
+    let exe = std::env::current_exe()?;
+    let base = directories::BaseDirs::new().context("No home folder found")?;
+    menu_entry(base.data_dir(), &exe)?;
     let paths = std::env::var_os("PATH").unwrap_or_default();
     let installed = std::env::split_paths(&paths).any(|d| d.join("forma").is_file());
-    let base = directories::BaseDirs::new().context("No home folder found")?;
     match base.executable_dir().filter(|_| !installed) {
-        Some(dir) => link(dir, &std::env::current_exe()?),
+        Some(dir) => link(dir, &exe),
         None => Ok(()),
     }
 }
 
+/// Writes the entry only while there is none or its program is gone.
+#[cfg(unix)]
+fn menu_entry(data: &Path, exe: &Path) -> Result<()> {
+    let file = data.join("applications/forma.desktop");
+    let old = crate::store::read_ini(&file);
+    if file.exists() && old.get("TryExec").is_none_or(|p| Path::new(p).is_file()) {
+        return Ok(());
+    }
+    let icon = data.join("icons/hicolor/512x512/apps/forma.png");
+    for f in [&file, &icon] {
+        std::fs::create_dir_all(f.parent().expect("both have a folder"))?;
+    }
+    std::fs::write(icon, include_bytes!("../assets/logo/kit/icon-512.png"))?;
+    let exe = exe.display();
+    std::fs::write(
+        file,
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Forma\nComment=Run Android devices in their own window\n\
+             TryExec={exe}\nExec=\"{exe}\" app\nIcon=forma\nStartupWMClass=forma\nCategories=Development;Emulator;\n"
+        ),
+    )?;
+    Ok(())
+}
+
 #[cfg(not(unix))]
-pub fn install() -> Result<()> {
+fn install() -> Result<()> {
     Ok(())
 }
 
 /// Links `forma` in `dir` to the program. Replaces only a link that leads nowhere, never a file.
 #[cfg(unix)]
-fn link(dir: &std::path::Path, exe: &std::path::Path) -> Result<()> {
+fn link(dir: &Path, exe: &Path) -> Result<()> {
     let link = dir.join("forma");
     if link.exists() {
         return Ok(());
@@ -303,9 +379,16 @@ mod tests {
 
     #[test]
     fn reads_the_options_of_the_emulator() {
-        assert_eq!(read("").unwrap(), Command::Manager);
+        assert_eq!(read("app").unwrap(), Command::Manager);
+        assert_eq!(read("").unwrap(), Command::Plain);
+        assert!(matches!(read("-headless").unwrap(), Command::Start(s) if s.name.is_empty() && s.no_window));
         assert_eq!(read("-list-avds").unwrap(), Command::List);
-        assert_eq!(read("stop one").unwrap(), Command::Stop("one".into()));
+        assert_eq!(read("stop one").unwrap(), Command::Stop(Some("one".into())));
+        assert_eq!(read("list").unwrap(), Command::List);
+        assert_eq!(read("stop").unwrap(), Command::Stop(None));
+        let named = Start { name: "one".into(), no_window: true, ..Default::default() };
+        assert_eq!(read("start one --headless").unwrap(), Command::Start(named));
+        assert_eq!(read("start --window").unwrap(), Command::Start(Start::default()));
         assert_eq!(read("-accel-check").unwrap(), Command::Engine(vec!["-accel-check".into()]));
         let expected = Start {
             name: "one".into(),
@@ -342,7 +425,7 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_run() {
-        for bad in ["start", "-avd", "stop", "-no-window", "-wipe-data -verbose", "@one -camera-back webcam0"] {
+        for bad in ["begin", "-avd", "-wipe-data -verbose", "@one -camera-back webcam0"] {
             assert!(read(bad).is_err(), "{bad:?}");
         }
     }

@@ -261,15 +261,19 @@ impl Window {
             _ => None,
         };
         if let Some((text, color, busy)) = state {
-            let area = rect.shrink(10.0);
-            let mut ui = ui
-                .new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::bottom_up(egui::Align::Center)));
-            Frame::new().fill(CARD).corner_radius(10).inner_margin(10).show(&mut ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+            let place = rect.center_bottom() - vec2(0.0, 10.0);
+            let area = egui::Area::new(ui.scope_id().with("state")).fixed_pos(place).pivot(egui::Align2::CENTER_BOTTOM);
+            area.interactable(false).show(ui.ctx(), |ui| {
+                ui.set_max_width(rect.width() - 20.0);
+                Frame::new().fill(CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
                     if busy {
-                        ui.spinner();
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(text).color(color));
+                        });
+                    } else {
+                        ui.label(RichText::new(text).color(color));
                     }
-                    ui.label(RichText::new(text).color(color));
                 });
             });
         }
@@ -420,7 +424,7 @@ fn frame_controls(ui: &mut Ui, all: Rect) {
 }
 
 fn open_manager() -> Result<()> {
-    let mut child = Command::new(std::env::current_exe()?).spawn()?;
+    let mut child = Command::new(std::env::current_exe()?).arg("app").spawn()?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }

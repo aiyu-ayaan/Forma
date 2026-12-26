@@ -1,7 +1,6 @@
 //! The Forma window. Disk and network work runs on other threads, so the window always answers.
 
 use crate::catalog::{Catalog, Package};
-use crate::cli;
 use crate::download::{self, Job, Jobs, Phase, human};
 use crate::engine::{self, Running};
 use crate::store::{Device, Store};
@@ -68,9 +67,6 @@ pub struct App {
 
 pub fn run() -> Result<()> {
     let store = Store::open()?;
-    if let Err(e) = cli::install() {
-        eprintln!("The forma command could not be installed: {e:#}");
-    }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/kit/icon-192.png"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -227,6 +223,14 @@ impl App {
         });
     }
 
+    fn make_default(&self, name: &str) {
+        let mut store = self.store.lock().unwrap();
+        store.settings.default_device = Some(name.into());
+        if let Err(e) = store.save() {
+            self.say(format!("{e:#}"));
+        }
+    }
+
     fn say(&self, text: impl Into<String>) {
         *self.shared.message.lock().unwrap() = Some(text.into());
     }
@@ -366,12 +370,20 @@ impl App {
                 self.page = Page::Versions;
             }
         }
+        let default = self.store.lock().unwrap().default_device().map(|d| d.name);
         for d in &disk.devices {
             let opened = self.shared.windows.lock().unwrap().contains(&d.name);
             card(ui, false, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&d.name).size(14.5).strong());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&d.name).size(14.5).strong());
+                            if Some(&d.name) == default.as_ref() {
+                                ui.label(RichText::new("Default").color(MINT).small());
+                            } else if ui.small_button("Make default").clicked() {
+                                self.make_default(&d.name);
+                            }
+                        });
                         ui.label(quiet(d.image.split(';').nth(1).unwrap_or_default().replace("android-", "API ")));
                         ui.label(quiet(d.dir.display().to_string()).small());
                     });

@@ -21,6 +21,8 @@ pub struct Settings {
     pub accepted: BTreeMap<String, String>,
     /// Keep what runs on a device when it stops, so the next start continues there.
     pub save_state: bool,
+    /// The device that `forma` starts when no name is given.
+    pub default_device: Option<String>,
 }
 
 impl Default for Settings {
@@ -31,6 +33,7 @@ impl Default for Settings {
             devices_dir: data.join("devices"),
             accepted: BTreeMap::new(),
             save_state: true,
+            default_device: None,
         }
     }
 }
@@ -135,6 +138,13 @@ impl Store {
             .collect();
         found.sort_by(|a, b| a.name.cmp(&b.name));
         found
+    }
+
+    /// The chosen device, or the first one while none is chosen or the chosen one is gone.
+    pub fn default_device(&self) -> Option<Device> {
+        let mut devices = self.devices();
+        let chosen = devices.iter().position(|d| Some(&d.name) == self.settings.default_device.as_ref());
+        (!devices.is_empty()).then(|| devices.swap_remove(chosen.unwrap_or(0)))
     }
 
     pub fn device(&self, name: &str) -> Result<Device> {
@@ -273,6 +283,13 @@ mod tests {
         assert!(s.create_device("ONE", IMAGE).is_err());
         assert_eq!(s.devices(), vec![d.clone()]);
         assert_eq!(read_ini(&d.dir.join("config.ini"))["hw.camera.back"], "emulated");
+        let (mut s, two) = (s, "two".to_string());
+        s.create_device(&two, IMAGE).unwrap();
+        assert_eq!(s.default_device(), Some(d.clone()), "the first one without a choice");
+        s.settings.default_device = Some(two.clone());
+        assert_eq!(s.default_device().unwrap().name, two);
+        s.delete_device(&two).unwrap();
+        assert_eq!(s.default_device(), Some(d.clone()));
         let state = d.dir.join("snapshots/default_boot");
         fs::create_dir_all(&state).unwrap();
         s.forget_state(&d).unwrap();
