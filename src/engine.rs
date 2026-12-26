@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tonic::metadata::MetadataValue;
 use tonic::service::interceptor::InterceptedService;
@@ -169,10 +170,23 @@ pub fn command(store: &Store) -> Result<Command> {
     Ok(command)
 }
 
+/// Set to end a start that still waits for the engine.
+pub static GIVE_UP: AtomicBool = AtomicBool::new(false);
+
+/// The port that the user chose, unless the control port is chosen too.
+fn own_port(options: &[String]) -> Option<u32> {
+    let at = options.iter().position(|o| o == "-port" || o == "-ports")?;
+    let port = options.get(at + 1)?.split(',').next()?.parse().ok()?;
+    (!options.iter().any(|o| o == "-grpc")).then_some(port)
+}
+
 /// Starts a device and waits until the engine answers. Android itself still boots after that.
 /// `options` go to the engine as they are.
 pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> Result<Running> {
     let device = store.device(name)?;
+    // One engine per device: a second start waits here and then finds the device running.
+    let lock = File::create(store.avd_home().join(format!("{name}.start")))?;
+    lock.lock().context("Cannot lock the device")?;
     if let Ok(r) = find(store, name) {
         return Ok(r);
     }
@@ -201,6 +215,10 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
+    // With an own port and nothing else the engine opens no control server, and Forma would wait forever.
+    if let Some(port) = own_port(options) {
+        command.args(["-grpc", &(port + 3000).to_string()]);
+    }
     if !store.settings.sound.plays(headless) {
         // Not `-no-audio`: that removes the sound card from Android, and the saved state would no longer fit.
         command.env("QEMU_AUDIO_DRV", "none");
@@ -217,6 +235,11 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
         if let Ok(r) = find(store, name) {
             std::thread::spawn(move || child.wait());
             return Ok(r);
+        }
+        if GIVE_UP.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("The start of {name} was cancelled");
         }
         // The first start of a device writes its whole data image, which takes minutes on a slow drive.
         if began.elapsed() > Duration::from_secs(300) {
@@ -253,6 +276,11 @@ pub fn check_end(name: &str, log: &Path) -> Result<()> {
         return Ok(());
     }
     bail!("{name} stopped unexpectedly. Start it again to continue. Details: {}", log.display())
+}
+
+/// Somebody asked the engine to stop, no matter who.
+pub fn stop_began(log: &Path) -> bool {
+    fs::read_to_string(log).is_ok_and(|l| l.contains("to shutdown gracefully"))
 }
 
 /// A stop writes the first line at its begin. Saving writes the second at its begin and the third at its end.
@@ -303,7 +331,11 @@ impl Control {
 
     pub async fn screenshot(&mut self) -> Result<Vec<u8>> {
         let format = api::ImageFormat { format: api::image_format::ImgFormat::Png as i32, ..Default::default() };
-        Ok(self.0.get_screenshot(format).await?.into_inner().image)
+        let image = self.0.get_screenshot(format).await?.into_inner().image;
+        if image.is_empty() {
+            bail!("The device has no picture yet. Try again in a moment");
+        }
+        Ok(image)
     }
 
     /// Frames as RGB bytes, at most `side` pixels in each direction. Sends one only when the screen changes.
@@ -424,6 +456,13 @@ pub fn adb(r: &Running, args: &[&str]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_own_port_needs_a_control_port() {
+        let port = |line: &str| own_port(&line.split(' ').map(String::from).collect::<Vec<_>>());
+        assert_eq!((port("-port 5570"), port("-verbose -ports 5580,5581")), (Some(5570), Some(5580)));
+        assert_eq!((port("-port 5570 -grpc 9000"), port("-verbose"), port("-port")), (None, None, None));
+    }
 
     #[test]
     fn tells_a_stop_from_a_crash() {

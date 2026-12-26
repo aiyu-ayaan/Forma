@@ -63,7 +63,7 @@ fn start(p: &StartDevice) -> Result<Running> {
     }
     // The device starts here, with its options, and the window then connects to it.
     let running = engine::start(&store, &p.device, false, &options)?;
-    let mut child = window::spawn(&p.device)?;
+    let mut child = window::spawn(&p.device, false)?;
     std::thread::sleep(Duration::from_secs(1));
     if child.try_wait()?.is_some() {
         window::outcome(child.wait_with_output()?)?;

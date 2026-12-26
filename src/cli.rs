@@ -29,6 +29,8 @@ Press it again to return at once and let the device finish alone.
 Options for the start:
   --window                show the device in a window (default); also for one that runs headless
   --headless              no window, for scripts and AI agents
+  --quick-boot            continue from the saved state and save it at the stop, whatever the settings say
+  --cold-boot             boot Android fresh this time; the state is still saved at the stop
   --no-snapshot           boot fresh and do not save the state
   --wipe-data             delete all apps and files of the device first; asks before
 
@@ -96,6 +98,7 @@ struct Start {
     name: String,
     no_window: bool,
     no_snapshot: bool,
+    quick: bool,
     wipe: bool,
     engine: Vec<String>,
 }
@@ -138,6 +141,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
             "-no-window" | "-headless" => start.no_window = true,
             "-window" => start.no_window = false,
             "-no-snapshot" => start.no_snapshot = true,
+            "-quick-boot" => start.quick = true,
+            "-cold-boot" => start.engine.push("-no-snapshot-load".into()),
             "-wipe-data" => start.wipe = true,
             "-qemu" => {
                 start.engine.push(arg);
@@ -152,13 +157,16 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
             },
         }
     }
+    if start.quick && (start.no_snapshot || start.engine.iter().any(|o| o == "-no-snapshot-load")) {
+        bail!("Choose either --quick-boot or a fresh boot");
+    }
     if !start.name.is_empty() {
         return Ok(Command::Start(start));
     }
     if start.wipe {
         bail!("Which device? -wipe-data needs `-avd NAME`");
     }
-    if asked || start.engine.is_empty() || start.no_window || start.no_snapshot {
+    if asked || start.engine.is_empty() || start.no_window || start.no_snapshot || start.quick {
         return Ok(Command::Start(start));
     }
     Ok(Command::Engine(start.engine))
@@ -292,7 +300,7 @@ fn start(mut s: Start) -> Result<()> {
         confirm_wipe(&s.name)?;
         s.engine.insert(0, "-wipe-data".into());
     }
-    store.settings.save_state &= !s.no_snapshot;
+    store.settings.save_state = s.quick || store.settings.save_state && !s.no_snapshot;
     stop_on_interrupt(store.clone(), s.name.clone())?;
     follow_log(&store, &s.name);
     if !s.no_window {
@@ -404,6 +412,7 @@ fn stop_on_interrupt(store: Store, name: String) -> Result<()> {
             // Right after the start the engine does not answer yet.
             let result = (0..1200)
                 .find_map(|_| {
+                    engine::GIVE_UP.store(true, std::sync::atomic::Ordering::Relaxed);
                     let found = engine::find(&store, &name).ok();
                     if found.is_none() {
                         std::thread::sleep(Duration::from_millis(250));
@@ -493,6 +502,10 @@ mod tests {
         assert_eq!(read("record one -o a.webm --time-limit 5").unwrap(), Command::Record(capture));
         let port = Start { engine: vec!["-port".into(), "5560".into()], ..Default::default() };
         assert_eq!(read("start -port 5560").unwrap(), Command::Start(port), "the default device");
+        let cold = Start { name: "one".into(), engine: vec!["-no-snapshot-load".into()], ..Default::default() };
+        assert_eq!(read("start one --cold-boot").unwrap(), Command::Start(cold));
+        assert_eq!(read("--quick-boot").unwrap(), Command::Start(Start { quick: true, ..Default::default() }));
+        assert!(read("--quick-boot --cold-boot").is_err());
         assert_eq!(read("scan").unwrap(), Command::Scan(None));
         assert_eq!(read("scan /data").unwrap(), Command::Scan(Some("/data".into())));
         assert_eq!(read("screenshot").unwrap(), Command::Screenshot(Capture::default()));

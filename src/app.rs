@@ -216,11 +216,11 @@ impl App {
     }
 
     /// Opens the device in its own process, which also starts it. Both outlive this window.
-    fn open(&self, name: &str) {
+    fn open(&self, name: &str, cold: bool) {
         let (name, shared) = (name.to_string(), self.shared.clone());
         shared.windows.lock().unwrap().insert(name.clone());
         self.background(move |_| {
-            let result = open_window(&name);
+            let result = open_window(&name, cold);
             shared.windows.lock().unwrap().remove(&name);
             result
         });
@@ -396,7 +396,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(r) = disk.running.iter().find(|r| r.name == d.name) {
                             if !opened && ui.add(primary("Open")).clicked() {
-                                self.open(&d.name);
+                                self.open(&d.name, false);
                             }
                             if ui.button("Stop").clicked() {
                                 let r = r.clone();
@@ -408,7 +408,10 @@ impl App {
                             ui.spinner();
                         } else {
                             if ui.add(primary("Start")).clicked() {
-                                self.open(&d.name);
+                                self.open(&d.name, false);
+                            }
+                            if ui.button("Cold boot").on_hover_text("Boot Android fresh this time").clicked() {
+                                self.open(&d.name, true);
                             }
                             if ui.button("Delete").clicked() {
                                 self.dialog = Some(Dialog::Delete { name: d.name.clone() });
@@ -482,14 +485,14 @@ impl App {
         });
         card(ui, false, |ui| {
             let mut store = self.store.lock().unwrap();
-            let text = RichText::new("Save the state of a device when it stops").strong();
+            let text = RichText::new("Quick boot: save the state when a device stops").strong();
             if ui.checkbox(&mut store.settings.save_state, text).changed()
                 && let Err(e) = store.save()
             {
                 self.say(format!("{e:#}"));
             }
             ui.label(
-                quiet("On: open apps continue where they were, and the start is fast. Off: Android boots fresh. Your apps and files stay either way. Counts from the next start.")
+                quiet("On: the next start is fast and open apps continue where they were. Off: Android always boots fresh. Your apps and files stay either way. Counts from the next start.")
                     .small(),
             );
         });
@@ -606,8 +609,8 @@ impl App {
 }
 
 /// Waits until the window of the device closes, and returns what it could not do.
-fn open_window(name: &str) -> Result<()> {
-    window::outcome(window::spawn(name)?.wait_with_output()?)
+fn open_window(name: &str, cold: bool) -> Result<()> {
+    window::outcome(window::spawn(name, cold)?.wait_with_output()?)
 }
 
 fn progress(ui: &mut Ui, job: &Job) {

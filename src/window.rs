@@ -13,12 +13,13 @@ use eframe::egui::{
 use std::fs::{self, File};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BEZEL: f32 = 8.0;
 const GAP: f32 = 8.0;
-const BAR: Vec2 = vec2(44.0, 488.0);
+const BAR: Vec2 = vec2(44.0, 512.0);
 const BUTTON: Vec2 = vec2(34.0, 32.0);
 /// Long side of the picture when the window opens.
 const LONG: f32 = 760.0;
@@ -43,6 +44,8 @@ struct Window {
     leave: bool,
     /// Since when the device saves and stops, by whatever cause.
     ending: Option<Instant>,
+    /// When the log was last read for a stop from outside.
+    looked: Instant,
     /// How long that took the last time.
     usual: Duration,
     saves: bool,
@@ -106,6 +109,7 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
                 stopping: false,
                 leave: false,
                 ending: None,
+                looked: Instant::now(),
                 usual,
                 saves,
                 stopped,
@@ -122,9 +126,9 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
 }
 
 /// Starts `forma -avd` as a process of its own, which outlives this one.
-pub fn spawn(name: &str) -> Result<Child> {
+pub fn spawn(name: &str, cold: bool) -> Result<Child> {
     let mut command = Command::new(std::env::current_exe()?);
-    command.args(["-avd", name]);
+    command.args(["-avd", name]).args(cold.then_some("-cold-boot"));
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -175,6 +179,7 @@ impl Window {
                     }
                     self.session = Some(session);
                 }
+                Err(_) if engine::GIVE_UP.load(Ordering::Relaxed) => self.leave = true,
                 Err(e) => self.error = Some(e),
             }
         }
@@ -222,6 +227,14 @@ impl Window {
             let size = picture_size(t.resolution_vec2(), self.shown.max_elem(), monitor);
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size(size)));
         }
+        // A terminal or an AI agent can stop the device too.
+        if self.session.is_some() && self.ending.is_none() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            if self.looked.elapsed() > Duration::from_secs(1) {
+                self.looked = Instant::now();
+                self.ending = engine::stop_began(&self.log).then(Instant::now);
+            }
+        }
         // The window stays until the state is saved, so everybody sees a stop, also one by an AI agent, and a crash.
         if self.ending.is_some() && !self.leave && self.error.is_none() {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -249,8 +262,10 @@ impl Window {
         }
         self.stopping = true;
         self.ending = Some(Instant::now());
-        if self.session.as_ref().is_some_and(|s| !s.send(Action::Stop)) {
-            self.leave = true;
+        match &self.session {
+            Some(s) if !s.send(Action::Stop) => self.leave = true,
+            Some(_) => {}
+            None => engine::GIVE_UP.store(true, Ordering::Relaxed),
         }
     }
 
@@ -341,6 +356,15 @@ impl Window {
             let (r, _) = ui.allocate_exact_size(vec2(BUTTON.x, 7.0), Sense::hover());
             ui.painter().hline(r.x_range().shrink(6.0), r.center().y, Stroke::new(1.0, LINE));
         };
+        // Free space to grab; the press reaches the frame below, which moves the window.
+        let (grip, _) = ui.allocate_exact_size(vec2(BUTTON.x, 24.0), Sense::hover());
+        for (x, y) in (0..3).flat_map(|x| [(x, 0), (x, 1)]) {
+            let at = grip.center() + vec2(x as f32 * 6.0 - 6.0, y as f32 * 6.0 - 3.0);
+            ui.painter().circle_filled(at, 1.4, QUIET);
+        }
+        if ui.rect_contains_pointer(grip) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
         if tool(ui, Icon::Close, "Close: stop the device").clicked() {
             self.stop();
         }
