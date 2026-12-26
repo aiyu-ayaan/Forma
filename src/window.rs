@@ -78,7 +78,7 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
             let started = Started::default();
             let (slot, ctx, device) = (started.clone(), cc.egui_ctx.clone(), name.clone());
             std::thread::spawn(move || {
-                let result = engine::start(&store, &device, &options).map_err(|e| format!("{e:#}"));
+                let result = engine::start(&store, &device, false, &options).map_err(|e| format!("{e:#}"));
                 *slot.lock().unwrap() = Some(result);
                 ctx.request_repaint();
             });

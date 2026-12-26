@@ -85,6 +85,8 @@ Screenshots and recordings take `-o FILE` and, if several devices run, the name 
 
 Forma finds devices in its own folder at every start. `forma scan FOLDER`, or Scan under Settings, also adds the engine and images of an Android SDK, and everything from an older Forma folder, for example after a new installation of the system. It links to the files and copies nothing. Devices of Android Studio are skipped, because they lack the layouts.
 
+A device with a window plays its sound on this computer, a headless one is silent. Settings changes this to always or never, from the next start of a device. A headless device that gets a window later stays silent until it is started again. Recordings have sound in every case.
+
 ## Close, minimize, keep running
 
 - **Close** in the toolbar saves and stops the device, like in the Android Emulator.

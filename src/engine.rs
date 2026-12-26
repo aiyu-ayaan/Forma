@@ -171,7 +171,7 @@ pub fn command(store: &Store) -> Result<Command> {
 
 /// Starts a device and waits until the engine answers. Android itself still boots after that.
 /// `options` go to the engine as they are.
-pub fn start(store: &Store, name: &str, options: &[String]) -> Result<Running> {
+pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> Result<Running> {
     let device = store.device(name)?;
     if let Ok(r) = find(store, name) {
         return Ok(r);
@@ -201,6 +201,10 @@ pub fn start(store: &Store, name: &str, options: &[String]) -> Result<Running> {
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
+    if !store.settings.sound.plays(headless) {
+        // Not `-no-audio`: that removes the sound card from Android, and the saved state would no longer fit.
+        command.env("QEMU_AUDIO_DRV", "none");
+    }
     // Devices outlive the Forma process that started them, also when its terminal closes.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);

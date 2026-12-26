@@ -24,7 +24,8 @@ Steps: list_images, download_image if none is installed, create_device, start_de
 stop_device.
 
 Ways to start a device (start_device):
-- mode headless, the default: no window. Best for tests and work on your own. All tools and adb work.
+- mode headless, the default: no window. Best for tests and work on your own. All tools and adb work. \
+The computer stays silent unless the user chose otherwise in the settings.
 - mode window: the user sees the device and can use it at the same time. It also opens a window for a device that \
 runs headless. It needs a desktop session.
 - fresh_boot true: Android boots from the beginning. Otherwise it continues from the saved state within seconds.
@@ -55,13 +56,13 @@ fn start(p: &StartDevice) -> Result<Running> {
     }
     store.settings.save_state = p.save_state.unwrap_or(store.settings.save_state);
     if matches!(p.mode, Mode::Headless) || window::is_open(&store, &p.device) {
-        return engine::start(&store, &p.device, &options);
+        return engine::start(&store, &p.device, true, &options);
     }
     if !engine::has_screen() {
         bail!("There is no desktop session for a window. Use mode headless");
     }
     // The device starts here, with its options, and the window then connects to it.
-    let running = engine::start(&store, &p.device, &options)?;
+    let running = engine::start(&store, &p.device, false, &options)?;
     let mut child = window::spawn(&p.device)?;
     std::thread::sleep(Duration::from_secs(1));
     if child.try_wait()?.is_some() {

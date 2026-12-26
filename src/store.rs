@@ -10,6 +10,22 @@ use std::path::{Component, Path, PathBuf};
 /// Written into a package folder once it is complete; holds the revision.
 pub const MARKER: &str = "forma.revision";
 
+/// When the sound of a device plays on this computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sound {
+    #[default]
+    Window,
+    Always,
+    Never,
+}
+
+impl Sound {
+    pub fn plays(self, headless: bool) -> bool {
+        self == Self::Always || self == Self::Window && !headless
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -21,6 +37,7 @@ pub struct Settings {
     pub accepted: BTreeMap<String, String>,
     /// Keep what runs on a device when it stops, so the next start continues there.
     pub save_state: bool,
+    pub sound: Sound,
     /// The device that `forma` starts when no name is given.
     pub default_device: Option<String>,
 }
@@ -33,6 +50,7 @@ impl Default for Settings {
             devices_dir: data.join("devices"),
             accepted: BTreeMap::new(),
             save_state: true,
+            sound: Sound::default(),
             default_device: None,
         }
     }
@@ -457,7 +475,9 @@ mod tests {
         let (mut s, root) = store("state");
         fs::create_dir_all(root.join("config")).unwrap();
         fs::write(root.join("config/settings.json"), r#"{"accepted": {}}"#).unwrap();
-        assert!(Store::open_at(root.join("config")).unwrap().settings.save_state);
+        let old = Store::open_at(root.join("config")).unwrap().settings;
+        assert!(old.save_state && old.sound.plays(false) && !old.sound.plays(true));
+        assert!(Sound::Always.plays(true) && !Sound::Never.plays(false));
         s.settings.save_state = false;
         s.save().unwrap();
         assert!(!Store::open_at(root.join("config")).unwrap().settings.save_state);

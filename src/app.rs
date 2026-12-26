@@ -3,7 +3,7 @@
 use crate::catalog::{Catalog, Package};
 use crate::download::{self, Job, Jobs, Phase, human};
 use crate::engine::{self, Running};
-use crate::store::{Device, Store};
+use crate::store::{Device, Sound, Store};
 use crate::window;
 use crate::{APP, TITLE};
 use anyhow::Result;
@@ -492,6 +492,23 @@ impl App {
                 quiet("On: open apps continue where they were, and the start is fast. Off: Android boots fresh. Your apps and files stay either way. Counts from the next start.")
                     .small(),
             );
+        });
+        card(ui, false, |ui| {
+            ui.label(RichText::new("Sound of a device on this computer").strong());
+            let mut store = self.store.lock().unwrap();
+            ui.horizontal(|ui| {
+                let sound = &mut store.settings.sound;
+                let before = *sound;
+                ui.radio_value(sound, Sound::Window, "Only with a window");
+                ui.radio_value(sound, Sound::Always, "Always, also headless");
+                ui.radio_value(sound, Sound::Never, "Never");
+                if *sound != before
+                    && let Err(e) = store.save()
+                {
+                    self.say(format!("{e:#}"));
+                }
+            });
+            ui.label(quiet("Counts from the next start of a device.").small());
         });
         card(ui, false, |ui| {
             ui.label(RichText::new("Control Forma from an AI client").strong());

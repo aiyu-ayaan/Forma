@@ -297,7 +297,7 @@ fn start(mut s: Start) -> Result<()> {
     if !s.no_window {
         return window::run(store, &s.name, s.engine);
     }
-    let running = engine::start(&store, &s.name, &s.engine)?;
+    let running = engine::start(&store, &s.name, true, &s.engine)?;
     eprintln!("{} runs as {}. Press Ctrl+C to stop it", running.name, running.serial);
     wait_until_gone(&running);
     Ok(())
