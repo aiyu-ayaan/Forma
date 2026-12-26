@@ -1,23 +1,95 @@
-<img src="assets/logo/forma-horizontal.svg" alt="Forma" width="320">
+<img src="assets/logo/kit/forma-symbol-app-icon.svg" alt="Forma logo" width="72" />
 
-A desktop app that downloads Android system images, runs them and shows each device in its own compact window, like the Android Emulator. Written in Rust for Linux and Windows.
+# Forma
 
-Forma is a window and device manager around Google's Android Emulator engine. It downloads the engine and the images directly from Google and never redistributes them.
+[![License: Apache-2.0](https://img.shields.io/github/license/aiyu-ayaan/Forma)](LICENSE)
+[![Last commit](https://img.shields.io/github/last-commit/aiyu-ayaan/Forma/master)](https://github.com/aiyu-ayaan/Forma/commits/master)
+[![Open issues](https://img.shields.io/github/issues/aiyu-ayaan/Forma)](https://github.com/aiyu-ayaan/Forma/issues)
 
-Status: early development. The first version runs on Linux with an x86-64 processor and KVM. Windows is planned and not tested yet.
+![Rust](https://img.shields.io/badge/built%20with-Rust-000000?logo=rust&logoColor=white)
+![egui](https://img.shields.io/badge/interface-egui-5BE7A9)
+![Android](https://img.shields.io/badge/runs-Android%20images-3DDC84?logo=android&logoColor=white)
+![MCP](https://img.shields.io/badge/AI%20agents-MCP%20server-1A1A1A)
+![Platform](https://img.shields.io/badge/platform-Linux%20x86--64-informational?logo=linux&logoColor=white)
 
-## What works
+A desktop app that downloads Android system images, runs them and shows each device in its own compact
+window, like the Android Emulator. One command, `forma`, starts your default device, and an MCP server lets
+AI agents use devices too.
 
-- Lists Google's Android versions and marks the recommended one
-- Downloads the engine and an image with progress, pause, resume and a checksum check, after you accept Google's licence
-- Shows each device in its own window without a title bar, with touch, keyboard and a slim toolbar: close, minimize, power, volume, rotate, screenshot, record, layout, back, home, recent apps and more
-- **More > Extended controls** simulates calls, text messages, signal and network speed, battery, fingerprint, sensors, tilt, location, snapshots and the clipboard. Devices made by an earlier version get a modem and GPS at their next start, which is a full boot once
-- Starts, lists and stops devices from the command line, with the options of Google's `emulator`
-- Runs devices headless, for scripts and AI agents
-- Saves the state of a device when it stops, so the next start continues there; Settings can turn this off
-- Switches a running device between Phone, Foldable, Tablet and Desktop
+Forma is a window and device manager around Google's Android Emulator engine. It downloads the engine and the
+images directly from Google and never redistributes them.
+
+- **Android versions** straight from Google, with the recommended one marked; downloads show progress, pause, resume and are checked, after you accept Google's licence
+- **Compact device window** without a title bar: touch, keyboard and a slim toolbar with close, minimize, power, volume, rotate, screenshot, record, layout, back, home, recent apps and more
+- **Four shapes from one device**: switch a running device between Phone, Foldable, Tablet and Desktop
+- **Extended controls**: calls, text messages, signal and network speed, battery, fingerprint, sensors, tilt, location, snapshots and the clipboard
+- **Screenshots and recordings** with sound, from the toolbar or the command line
+- **Quick boot**: a device continues where it stopped; a cold boot is one click or option away
+- **Command line** that takes the options of Google's `emulator`
+- **Headless** devices for scripts and AI agents, silent by default
+- **MCP server** on this computer only; deleting a device always needs your click in Forma
+- **Finds what you have**: adds images and devices from a folder without copying them
+- **One engine per device**, so a second start never damages the data
 - Installs an APK that you drop on the device window
-- Lets an AI client do the same over MCP; deleting a device always needs your click in Forma
+
+**Status:** early development, no release yet. It runs on Linux with an x86-64 processor and KVM. Windows is planned
+and not tested. In the Extended controls, location, fingerprint and loading a snapshot are not tested yet.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    subgraph You
+        Term["Terminal<br/>forma"]
+        List["Device list<br/>versions, devices, settings"]
+        Agent["AI client"]
+    end
+
+    subgraph Forma["Forma: Rust, one program"]
+        Win["Device window<br/>one process per device"]
+        Head["Headless start"]
+        Mcp["MCP server<br/>standard input and output"]
+        Store["Store<br/>images, devices, settings"]
+        Down["Downloads<br/>resume and checksum"]
+    end
+
+    Engine["Google's emulator engine<br/>one per device"]
+    Google(("Google<br/>images and engine"))
+    Disk[("Your folders<br/>images and device data")]
+
+    Term --> Win & Head
+    List --> Win
+    List --> Down
+    Agent --> Mcp
+    Mcp --> Win & Head & Down
+    Win & Head --> Engine
+    Win <-->|"gRPC on 127.0.0.1: picture, touch, keys"| Engine
+    Win -->|"adb: layouts, APK files, controls"| Engine
+    Down -->|HTTPS| Google
+    Down --> Store
+    Store --> Disk
+    Engine --> Disk
+```
+
+Each device window is its own process, and the engine runs apart from it. So a window can close while the device
+keeps running, and the device list can close without stopping anything.
+
+## Screenshots
+
+**Device window**
+
+<p align="center"><img src="assets/screenshots/device.png" alt="An Android phone in the Forma window with the toolbar beside it" width="320" /></p>
+
+**Extended controls**
+
+<p align="center"><img src="assets/screenshots/extended-controls.png" alt="Extended controls with sliders for the sensors and the turn of the device" width="75%" /></p>
+
+**Android versions and settings**
+
+<p>
+  <img src="assets/screenshots/versions.png" alt="List of Android versions with the recommended one on top" width="49%" />
+  <img src="assets/screenshots/settings.png" alt="Settings for storage, quick boot, sound and AI clients" width="49%" />
+</p>
 
 ## Install on Ubuntu or Debian
 
@@ -82,13 +154,9 @@ The command runs as long as the device and prints the engine's messages. Ctrl+C 
 
 The commands of Google's `emulator` work too: `forma -avd NAME`, `forma @NAME` and `forma -list-avds`. Forma passes every other [option of Google's emulator](https://developer.android.com/studio/run/emulator-commandline) to the engine, for example `-memory 4096`, `-cores 4`, `-gpu host`, `-port 5556` or `-verbose`. It refuses the real webcam.
 
-Screenshots and recordings take `-o FILE` and, if several devices run, the name of the device. `forma record --time-limit 10` finishes by itself. Both commands print the path of the file. The toolbar of the device window has a button for each. Videos are WebM and at most 4 hours long, a limit of Google's engine.
-
-Forma finds devices in its own folder at every start. `forma scan FOLDER`, or Scan under Settings, also adds the engine and images of an Android SDK, and everything from an older Forma folder, for example after a new installation of the system. It links to the files and copies nothing. Devices of Android Studio are skipped, because they lack the layouts.
+## Quick boot and cold boot
 
 A device starts with a quick boot: it continues from the state saved at the last stop. `forma start NAME --cold-boot`, or Cold boot in the device list, boots Android fresh once. Settings turns quick boot off for good, and `--quick-boot` overrides that for one start. Each device runs only once at a time; a second start is refused, also from the other flavour.
-
-A device with a window plays its sound on this computer, a headless one is silent. Settings changes this to always or never, from the next start of a device. A headless device that gets a window later stays silent until it is started again. Recordings have sound in every case.
 
 ## Close, minimize, keep running
 
@@ -96,6 +164,35 @@ A device with a window plays its sound on this computer, a headless one is silen
 - **More > Close window, keep running** leaves the device on. Open it again from the device list or with `forma start NAME`.
 - The device list opens from the app menu, with **More > Devices and settings** on a device, or with `forma app`. Closing it stops nothing.
 - Drag the frame of a device window to move it, and its edges to resize it.
+
+## Extended controls
+
+**More > Extended controls** on a device opens a window that simulates what a computer lacks:
+
+| Page | What you can do |
+| --- | --- |
+| Phone | Call the device, hang up, answer, hold or refuse a call, send a text message |
+| Cellular | Signal strength, network speed, calls and mobile data on, roaming or off |
+| Battery | Level and charger |
+| Fingerprint | Touch the sensor with one of ten fingers |
+| Sensors | Temperature, light, air pressure, humidity, proximity, magnetic field and the turn of the device |
+| Location | Set a place. The device never learns where you are |
+| Snapshots | Save the device at this moment, load it again later, delete it |
+| Clipboard | Send text to the device or get it from there. Nothing is shared by itself |
+
+Devices made by an earlier version get a modem and GPS at their next start, which is a full boot once.
+
+## Take screenshots and record
+
+Screenshots and recordings take `-o FILE` and, if several devices run, the name of the device. `forma record --time-limit 10` finishes by itself. Both commands print the path of the file. The toolbar of the device window has a button for each. Videos are WebM and at most 4 hours long, a limit of Google's engine.
+
+## Sound
+
+A device with a window plays its sound on this computer, a headless one is silent. Settings changes this to always or never, from the next start of a device. A headless device that gets a window later stays silent until it is started again. Recordings have sound in every case.
+
+## Use the files you already have
+
+Forma finds devices in its own folder at every start. `forma scan FOLDER`, or Scan under Settings, also adds the engine and images of an Android SDK, and everything from an older Forma folder, for example after a new installation of the system. It links to the files and copies nothing. Devices of Android Studio are skipped, because they lack the layouts.
 
 ## Control it over MCP
 
@@ -123,6 +220,13 @@ If the client does not find `forma`, use the full path that Settings shows.
 
 The other tools list and download images, create, list and stop devices, change the layout, install an APK, take a screenshot, tap, swipe, type and read logs.
 
+## Tests
+
+```sh
+cargo test
+```
+
 ## Licence
 
-Apache-2.0, see [LICENSE](LICENSE). Android is a trademark of Google LLC. Forma is not affiliated with Google.
+Forma is released under the [Apache License 2.0](LICENSE). Android is a trademark of Google LLC. Forma is not
+affiliated with Google.
