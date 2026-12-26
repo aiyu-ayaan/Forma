@@ -207,7 +207,7 @@ impl Server {
     async fn start_device(&self, Parameters(p): Parameters<Name>) -> Result<String, String> {
         text(
             async {
-                let r = tokio::task::spawn_blocking(move || engine::start(&Store::open()?, &p.device)).await??;
+                let r = tokio::task::spawn_blocking(move || engine::start(&Store::open()?, &p.device, &[])).await??;
                 Ok(json!({"started": r.name, "adb_serial": r.serial}))
             }
             .await,

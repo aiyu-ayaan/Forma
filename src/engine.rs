@@ -51,6 +51,14 @@ pub struct Running {
     token: String,
 }
 
+impl Running {
+    /// A crashed engine leaves its file behind, so on Linux the process counts too.
+    pub fn alive(&self) -> bool {
+        announce_dir().is_some_and(|d| d.join(format!("pid_{}.ini", self.pid)).exists())
+            && (!cfg!(target_os = "linux") || Path::new(&format!("/proc/{}", self.pid)).exists())
+    }
+}
+
 fn announce_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Temp/avd/running"))
@@ -71,10 +79,6 @@ pub fn running(devices: &[Device]) -> Vec<Running> {
             let ini = read_ini(&path);
             let name = ini.get("avd.id").or(ini.get("avd.name"))?;
             devices.iter().find(|d| &d.name == name && ini.get("avd.dir").is_some_and(|p| d.dir == Path::new(p)))?;
-            // A crashed engine leaves its file behind.
-            if cfg!(target_os = "linux") && !PathBuf::from(format!("/proc/{pid}")).exists() {
-                return None;
-            }
             Some(Running {
                 name: name.clone(),
                 serial: format!("emulator-{}", ini.get("port.serial")?),
@@ -83,6 +87,7 @@ pub fn running(devices: &[Device]) -> Vec<Running> {
                 token: ini.get("grpc.token")?.clone(),
             })
         })
+        .filter(Running::alive)
         .collect()
 }
 
@@ -91,8 +96,21 @@ pub fn find(store: &Store, name: &str) -> Result<Running> {
     running(&store.devices()).into_iter().find(|r| r.name == name).with_context(|| format!("{name} is not running"))
 }
 
+/// The engine with the folders of this Forma setup, without any option yet.
+pub fn command(store: &Store) -> Result<Command> {
+    let sdk = store.sdk_dir();
+    let exe = sdk.join("emulator").join(if cfg!(windows) { "emulator.exe" } else { "emulator" });
+    if !exe.is_file() {
+        bail!("The emulator engine is not installed. Download an Android version first");
+    }
+    let mut command = Command::new(exe);
+    command.env("ANDROID_HOME", &sdk).env("ANDROID_SDK_ROOT", &sdk).env("ANDROID_AVD_HOME", store.avd_home());
+    Ok(command)
+}
+
 /// Starts a device and waits until the engine answers. Android itself still boots after that.
-pub fn start(store: &Store, name: &str) -> Result<Running> {
+/// `options` go to the engine as they are.
+pub fn start(store: &Store, name: &str, options: &[String]) -> Result<Running> {
     let device = store.device(name)?;
     if let Ok(r) = find(store, name) {
         return Ok(r);
@@ -100,31 +118,23 @@ pub fn start(store: &Store, name: &str) -> Result<Running> {
     if !device.dir.join("config.ini").is_file() {
         bail!("The data of {name} is missing. Is the drive with {} connected?", device.dir.display());
     }
-    let sdk = store.sdk_dir();
-    let exe = sdk.join("emulator").join(if cfg!(windows) { "emulator.exe" } else { "emulator" });
-    if !exe.is_file() {
-        bail!("The emulator engine is not installed. Download an Android version first");
-    }
+    let mut command = command(store)?;
     // The engine refuses a folder without these two.
     for d in ["platforms", "platform-tools"] {
-        fs::create_dir_all(sdk.join(d))?;
+        fs::create_dir_all(store.sdk_dir().join(d))?;
     }
     if !store.settings.save_state {
         store.forget_state(&device)?;
     }
-    let log = store.avd_home().join(format!("{name}.log"));
+    let log = store.log_file(name);
     let out = File::create(&log)?;
-    let mut command = Command::new(exe);
     // Without its window code the engine cannot change the layout, so it is loaded but stays hidden.
-    let screen = ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some());
-    let window = if cfg!(target_os = "linux") && !screen { "-no-window" } else { "-qt-hide-window" };
+    let window = if !has_screen() { "-no-window" } else { "-qt-hide-window" };
     command
         .args(["-avd", name, window, "-grpc-use-token", "-no-metrics", "-no-boot-anim"])
         .args(["-crash-report-mode", "never"])
         .args((!store.settings.save_state).then_some("-no-snapshot"))
-        .env("ANDROID_HOME", &sdk)
-        .env("ANDROID_SDK_ROOT", &sdk)
-        .env("ANDROID_AVD_HOME", store.avd_home())
+        .args(options)
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
@@ -141,13 +151,33 @@ pub fn start(store: &Store, name: &str) -> Result<Running> {
             std::thread::spawn(move || child.wait());
             return Ok(r);
         }
-        if began.elapsed() > Duration::from_secs(60) {
+        // The first start of a device writes its whole data image, which takes minutes on a slow drive.
+        if began.elapsed() > Duration::from_secs(300) {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("The engine did not answer within 60 seconds. Details: {}", log.display());
+            bail!("The engine did not answer within 5 minutes. Details: {}", log.display());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Stops a device and waits until the engine is gone, because it saves the state before that.
+pub fn stop(r: &Running) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async { Control::connect(r).await?.shut_down().await })?;
+    let began = Instant::now();
+    while r.alive() {
+        if began.elapsed() > Duration::from_secs(90) {
+            bail!("{} is still stopping", r.name);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// False on a server without a desktop.
+pub fn has_screen() -> bool {
+    !cfg!(target_os = "linux") || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some())
 }
 
 fn last_error(log: &str) -> String {

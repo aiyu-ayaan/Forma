@@ -1,0 +1,587 @@
+//! The window of one device: the screen in a thin frame with a slim toolbar beside it, like the Android Emulator.
+//! Every device window is its own process, so one device never holds up another.
+
+use crate::app::{CARD, INK, LINE, MINT, PANEL, QUIET, RED, style};
+use crate::engine::{self, LAYOUTS, Running};
+use crate::screen::{Action, Session};
+use crate::store::Store;
+use anyhow::{Context, Result, bail};
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, Frame, Pos2, Rect, ResizeDirection, RichText, Sense, Stroke, Ui, Vec2,
+    ViewportCommand, pos2, vec2,
+};
+use std::fs::{self, File};
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BEZEL: f32 = 8.0;
+const GAP: f32 = 8.0;
+const BAR: Vec2 = vec2(44.0, 456.0);
+const BUTTON: Vec2 = vec2(34.0, 32.0);
+/// Long side of the picture when the window opens.
+const LONG: f32 = 760.0;
+
+type Started = Arc<Mutex<Option<Result<Running, String>>>>;
+
+struct Window {
+    name: String,
+    runtime: tokio::runtime::Runtime,
+    started: Started,
+    session: Option<Session>,
+    screen: Option<egui::TextureHandle>,
+    /// Size of the picture as the window shows it.
+    shown: Vec2,
+    fitted: bool,
+    layout: usize,
+    error: Option<String>,
+    notice: Option<(String, Instant)>,
+    /// The device is saving and stopping; the window closes after that.
+    stopping: bool,
+    leave: bool,
+    /// Set when the device has stopped, unlike a window that closes and leaves it running.
+    stopped: Arc<Mutex<Option<Running>>>,
+    /// Held as long as the window is open.
+    _lock: File,
+}
+
+/// Opens the window of a device and starts the device if it does not run yet.
+pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
+    store.device(name)?;
+    let lock = File::create(lock_file(&store, name))?;
+    match lock.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => bail!("The window of {name} is already open"),
+        other => other.context("Cannot lock the device window")?,
+    }
+    let shown = picture_size(vec2(LAYOUTS[0].width as f32, LAYOUTS[0].height as f32), LONG, None);
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(format!("{name} - Forma"))
+            .with_app_id("forma")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_inner_size(window_size(shown))
+            .with_min_inner_size([240.0, BAR.y])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/kit/icon-192.png"))?),
+        ..Default::default()
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let name = name.to_string();
+    let stopped = Arc::<Mutex<Option<Running>>>::default();
+    let gone = stopped.clone();
+    eframe::run_native(
+        "forma-device",
+        native,
+        Box::new(move |cc| {
+            style(&cc.egui_ctx);
+            let started = Started::default();
+            let (slot, ctx, device) = (started.clone(), cc.egui_ctx.clone(), name.clone());
+            std::thread::spawn(move || {
+                let result = engine::start(&store, &device, &options).map_err(|e| format!("{e:#}"));
+                *slot.lock().unwrap() = Some(result);
+                ctx.request_repaint();
+            });
+            Ok(Box::new(Window {
+                name,
+                runtime,
+                started,
+                session: None,
+                screen: None,
+                shown,
+                fitted: false,
+                layout: 0,
+                error: None,
+                notice: None,
+                stopping: false,
+                leave: false,
+                stopped,
+                _lock: lock,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("The window could not open: {e}"))?;
+    // The picture ends a little before the engine does.
+    if let Some(r) = gone.lock().unwrap().take() {
+        crate::cli::wait_until_gone(&r);
+    }
+    Ok(())
+}
+
+/// Starts `forma -avd` as a process of its own, which outlives this one.
+pub fn spawn(name: &str) -> Result<Child> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(["-avd", name]);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    Ok(command.spawn()?)
+}
+
+/// What such a process reports at its end.
+pub fn outcome(out: Output) -> Result<()> {
+    if !out.status.success() {
+        let text = String::from_utf8_lossy(&out.stderr);
+        let line = text.lines().find_map(|l| l.strip_prefix("Error: ")).unwrap_or(text.trim());
+        bail!("{line}");
+    }
+    Ok(())
+}
+
+pub fn is_open(store: &Store, name: &str) -> bool {
+    let lock = File::open(lock_file(store, name));
+    lock.is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+}
+
+fn lock_file(store: &Store, name: &str) -> PathBuf {
+    store.avd_home().join(format!("{name}.window"))
+}
+
+/// The picture with `long` as its longer side, smaller if the monitor needs it.
+fn picture_size(pixels: Vec2, long: f32, monitor: Option<Vec2>) -> Vec2 {
+    let mut scale = long / pixels.max_elem();
+    if let Some(m) = monitor.filter(|m| m.min_elem() > 0.0) {
+        let room = m * 0.88 - (window_size(Vec2::ZERO) - vec2(0.0, BAR.y - 2.0 * BEZEL));
+        scale = scale.min(room.x / pixels.x).min(room.y / pixels.y);
+    }
+    pixels * scale
+}
+
+fn window_size(picture: Vec2) -> Vec2 {
+    vec2(picture.x + 2.0 * BEZEL + GAP + BAR.x, (picture.y + 2.0 * BEZEL).max(BAR.y))
+}
+
+impl Window {
+    fn update(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.started.lock().unwrap().take() {
+            match result {
+                Ok(r) => {
+                    let session = Session::open(self.runtime.handle(), ctx.clone(), r);
+                    if self.stopping {
+                        session.send(Action::Stop);
+                    }
+                    self.session = Some(session);
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.leave {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.stop();
+        }
+        if let Some(session) = &self.session {
+            let mut v = session.view.lock().unwrap();
+            self.layout = v.layout;
+            let message = v.message.take();
+            if v.closed {
+                if v.shown {
+                    self.leave = true;
+                    *self.stopped.lock().unwrap() = Some(session.running.clone());
+                } else {
+                    self.error = message;
+                }
+            } else if let Some(m) = message {
+                // A failed stop also reports here, and then closing must be possible again.
+                self.stopping = false;
+                self.notice = Some((m, Instant::now()));
+            }
+            let frame = v.frame.take();
+            let closed = v.closed;
+            drop(v);
+            if let Some(image) = frame {
+                let before = self.screen.as_ref().map(|t| t.aspect_ratio());
+                match &mut self.screen {
+                    Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+                    None => self.screen = Some(ctx.load_texture("device", image, egui::TextureOptions::LINEAR)),
+                }
+                let now = self.screen.as_ref().map(|t| t.aspect_ratio());
+                // The engine rounds the size of the frames, so a tiny difference is no new shape.
+                self.fitted &= before.zip(now).is_some_and(|(a, b)| (a - b).abs() < 0.02);
+            }
+            if closed {
+                self.session = None;
+            }
+        }
+        if let Some(t) = self.screen.as_ref().filter(|_| !self.fitted) {
+            self.fitted = true;
+            let monitor = ctx.input(|i| i.viewport().monitor_size);
+            let size = picture_size(t.resolution_vec2(), self.shown.max_elem(), monitor);
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size(size)));
+        }
+        if self.leave {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    /// Stops the device; the window closes when the engine is gone. A second click closes the window at once.
+    fn stop(&mut self) {
+        if self.stopping || self.error.is_some() {
+            self.leave = true;
+        }
+        self.stopping = true;
+        if self.session.as_ref().is_some_and(|s| !s.send(Action::Stop)) {
+            self.leave = true;
+        }
+    }
+
+    fn send(&self, action: Action) {
+        if let Some(s) = &self.session {
+            s.send(action);
+        }
+    }
+
+    fn screenshot(&self) {
+        let folder = directories::UserDirs::new()
+            .and_then(|d| d.picture_dir().map(|p| p.to_path_buf()))
+            .unwrap_or_else(std::env::temp_dir);
+        let seconds = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+        self.send(Action::Screenshot(folder.join(format!("{}-{seconds}.png", self.name))));
+    }
+
+    fn device(&mut self, ui: &mut Ui, body: Rect) {
+        ui.painter().rect_filled(body, 18, Color32::BLACK);
+        ui.painter().rect_stroke(body, 18, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        let rect = body.shrink(BEZEL);
+        let booted = self.session.as_ref().is_some_and(|s| s.view.lock().unwrap().booted);
+        if let (Some(session), Some(texture)) = (&self.session, &self.screen) {
+            let picture =
+                egui::Image::new((texture.id(), rect.size())).corner_radius(10).sense(Sense::click_and_drag());
+            let r = ui.put(rect, picture);
+            if ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            touch(session, ui, &r, rect);
+            keyboard(session, ui, &r);
+        }
+        let state = match (&self.error, &self.notice) {
+            (Some(e), _) => Some((e.clone(), RED, false)),
+            _ if self.stopping => Some(("Stopping".into(), QUIET, true)),
+            (_, Some((text, _))) => Some((text.clone(), QUIET, false)),
+            _ if !booted => Some(("Android is starting".into(), QUIET, true)),
+            _ => None,
+        };
+        if let Some((text, color, busy)) = state {
+            let area = rect.shrink(10.0);
+            let mut ui = ui
+                .new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::bottom_up(egui::Align::Center)));
+            Frame::new().fill(CARD).corner_radius(10).inner_margin(10).show(&mut ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if busy {
+                        ui.spinner();
+                    }
+                    ui.label(RichText::new(text).color(color));
+                });
+            });
+        }
+        if let Some((_, since)) = &self.notice {
+            match Duration::from_secs(5).checked_sub(since.elapsed()) {
+                Some(left) => ui.ctx().request_repaint_after(left),
+                None => self.notice = None,
+            }
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, rect: Rect) {
+        ui.painter().rect_filled(rect, 12, PANEL);
+        ui.painter().rect_stroke(rect, 12, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(5.0)));
+        let ui = &mut ui;
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let line = |ui: &mut Ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(BUTTON.x, 7.0), Sense::hover());
+            ui.painter().hline(r.x_range().shrink(6.0), r.center().y, Stroke::new(1.0, LINE));
+        };
+        if tool(ui, Icon::Close, "Close: stop the device").clicked() {
+            self.stop();
+        }
+        if tool(ui, Icon::Minimize, "Minimize").clicked() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        line(ui);
+        for (icon, name, key) in [
+            (Icon::Power, "Power", "Power"),
+            (Icon::VolumeUp, "Volume up", "AudioVolumeUp"),
+            (Icon::VolumeDown, "Volume down", "AudioVolumeDown"),
+        ] {
+            if tool(ui, icon, name).clicked() {
+                self.send(Action::Key(key));
+            }
+        }
+        for (icon, name, turn) in [(Icon::Left, "Rotate left", 1), (Icon::Right, "Rotate right", -1)] {
+            if tool(ui, icon, name).clicked() {
+                self.send(Action::Rotate(turn));
+            }
+        }
+        line(ui);
+        if tool(ui, Icon::Camera, "Take screenshot").clicked() {
+            self.screenshot();
+        }
+        let r = tool(ui, Icon::Layout, "Layout");
+        egui::Popup::menu(&r).show(|ui| {
+            for (i, l) in LAYOUTS.iter().enumerate() {
+                if ui.selectable_label(i == self.layout, l.name).clicked() && i != self.layout {
+                    self.send(Action::Layout(i));
+                }
+            }
+        });
+        line(ui);
+        for (icon, name, key) in [
+            (Icon::Back, "Back", "GoBack"),
+            (Icon::Home, "Home", "GoHome"),
+            (Icon::Recents, "Recent apps", "AppSwitch"),
+        ] {
+            if tool(ui, icon, name).clicked() {
+                self.send(Action::Key(key));
+            }
+        }
+        line(ui);
+        let r = tool(ui, Icon::More, "More");
+        egui::Popup::menu(&r).show(|ui| {
+            if let Some(s) = &self.session {
+                ui.label(RichText::new(format!("{} · {}", self.name, s.running.serial)).color(QUIET).small());
+            }
+            if ui.button("Devices and settings").clicked()
+                && let Err(e) = open_manager()
+            {
+                self.notice = Some((format!("{e:#}"), Instant::now()));
+            }
+            if ui.button("Close window, keep running").clicked() {
+                self.leave = true;
+            }
+            ui.label(RichText::new("Drop an APK on the screen to install it").color(QUIET).small());
+        });
+    }
+
+    fn install_dropped(&mut self, ctx: &egui::Context) {
+        let Some(session) = &self.session else { return };
+        for file in ctx.input(|i| i.raw.dropped_files.clone()) {
+            let path = file.path().to_path_buf();
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
+                continue;
+            }
+            self.notice = Some((format!("Installing {}", path.display()), Instant::now()));
+            let (running, view, ctx) = (session.running.clone(), session.view.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let result = engine::adb(&running, &["install", "-r", &path.to_string_lossy()]);
+                view.lock().unwrap().message =
+                    Some(result.map_or_else(|e| format!("{e:#}"), |_| "The app is installed".into()));
+                ctx.request_repaint();
+            });
+        }
+    }
+}
+
+impl eframe::App for Window {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.update(&ctx);
+        let all = ctx.content_rect();
+        frame_controls(ui, all);
+        let room = all.size() - vec2(2.0 * BEZEL + GAP + BAR.x, 2.0 * BEZEL);
+        let pixels = self.screen.as_ref().map_or(self.shown, |t| t.resolution_vec2());
+        self.shown = pixels * (room.x / pixels.x).min(room.y / pixels.y).max(0.01);
+        let width = self.shown.x + 2.0 * BEZEL + GAP + BAR.x;
+        let start = pos2(all.center().x - width / 2.0, all.top());
+        let body = Rect::from_min_size(start, self.shown + Vec2::splat(2.0 * BEZEL));
+        self.device(ui, body);
+        self.toolbar(ui, Rect::from_min_size(pos2(body.right() + GAP, all.top()), BAR));
+        self.install_dropped(&ctx);
+    }
+}
+
+/// Without a title bar the window itself moves with the frame and resizes at its edges.
+fn frame_controls(ui: &mut Ui, all: Rect) {
+    const EDGE: f32 = 5.0;
+    let r = ui.interact(all, ui.scope_id().with("move"), Sense::drag());
+    let Some(p) = r.interact_pointer_pos().or(r.hover_pos()) else { return };
+    let (w, e) = (p.x < all.left() + EDGE, p.x > all.right() - EDGE);
+    let (n, s) = (p.y < all.top() + EDGE, p.y > all.bottom() - EDGE);
+    let edge = match (n, s, w, e) {
+        (true, _, true, _) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest)),
+        (true, _, _, true) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast)),
+        (_, true, true, _) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest)),
+        (_, true, _, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast)),
+        (true, ..) => Some((ResizeDirection::North, CursorIcon::ResizeNorth)),
+        (_, true, ..) => Some((ResizeDirection::South, CursorIcon::ResizeSouth)),
+        (_, _, true, _) => Some((ResizeDirection::West, CursorIcon::ResizeWest)),
+        (_, _, _, true) => Some((ResizeDirection::East, CursorIcon::ResizeEast)),
+        _ => None,
+    };
+    if let Some((_, cursor)) = edge {
+        ui.ctx().set_cursor_icon(cursor);
+    }
+    if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+        ui.ctx().send_viewport_cmd(edge.map_or(ViewportCommand::StartDrag, |(d, _)| ViewportCommand::BeginResize(d)));
+    }
+}
+
+fn open_manager() -> Result<()> {
+    let mut child = Command::new(std::env::current_exe()?).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Close,
+    Minimize,
+    Power,
+    VolumeUp,
+    VolumeDown,
+    Left,
+    Right,
+    Camera,
+    Layout,
+    Back,
+    Home,
+    Recents,
+    More,
+}
+
+fn tool(ui: &mut Ui, icon: Icon, name: &str) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(BUTTON, Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let red = matches!(icon, Icon::Close) && r.hovered();
+    let (fill, color) = match (r.is_pointer_button_down_on(), r.hovered() || r.has_focus()) {
+        (true, _) => (MINT, INK),
+        (_, true) => (if red { RED } else { LINE }, if red { INK } else { Color32::WHITE }),
+        _ => (Color32::TRANSPARENT, QUIET),
+    };
+    ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same(7), fill);
+    draw(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(18.0)), icon, color);
+    r.on_hover_text(name)
+}
+
+/// Draws on a grid of 24 by 24, so all icons share one line width.
+fn draw(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    let unit = rect.width() / 24.0;
+    let at = |x: f32, y: f32| rect.min + vec2(x, y) * unit;
+    let stroke = Stroke::new(1.6, color);
+    let line = |points: &[(f32, f32)]| {
+        painter.line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke);
+    };
+    // Angles in degrees, clockwise from the right.
+    let arc = |x: f32, y: f32, radius: f32, from: f32, to: f32| {
+        let points = (0..=20).map(|i| {
+            let a = (from + (to - from) * i as f32 / 20.0).to_radians();
+            at(x + radius * a.cos(), y + radius * a.sin())
+        });
+        painter.line(points.collect(), stroke);
+    };
+    let square = |x: f32, y: f32, w: f32, h: f32| {
+        let r = Rect::from_min_max(at(x, y), at(x + w, y + h));
+        painter.rect_stroke(r, 2, stroke, egui::StrokeKind::Middle);
+    };
+    match icon {
+        Icon::Close => {
+            line(&[(5.0, 5.0), (19.0, 19.0)]);
+            line(&[(19.0, 5.0), (5.0, 19.0)]);
+        }
+        Icon::Minimize => line(&[(5.0, 17.0), (19.0, 17.0)]),
+        Icon::Power => {
+            arc(12.0, 13.0, 8.0, -50.0, 230.0);
+            line(&[(12.0, 3.0), (12.0, 12.0)]);
+        }
+        Icon::VolumeUp | Icon::VolumeDown => {
+            line(&[(3.0, 9.0), (7.0, 9.0), (12.0, 4.5), (12.0, 19.5), (7.0, 15.0), (3.0, 15.0), (3.0, 9.0)]);
+            arc(12.0, 12.0, 4.5, -45.0, 45.0);
+            if matches!(icon, Icon::VolumeUp) {
+                arc(12.0, 12.0, 9.0, -45.0, 45.0);
+            }
+        }
+        Icon::Left => {
+            arc(12.0, 12.0, 8.0, -150.0, 130.0);
+            line(&[(4.5, 3.0), (5.0, 8.3), (10.3, 8.0)]);
+        }
+        Icon::Right => {
+            arc(12.0, 12.0, 8.0, -30.0, -310.0);
+            line(&[(19.5, 3.0), (19.0, 8.3), (13.7, 8.0)]);
+        }
+        Icon::Camera => {
+            square(2.5, 7.0, 19.0, 13.0);
+            line(&[(8.0, 7.0), (9.5, 4.0), (14.5, 4.0), (16.0, 7.0)]);
+            painter.circle_stroke(at(12.0, 13.5), 3.5 * unit, stroke);
+        }
+        Icon::Layout => {
+            square(2.5, 4.0, 19.0, 14.0);
+            square(13.5, 9.0, 8.0, 12.0);
+        }
+        Icon::Back => line(&[(17.5, 4.0), (5.5, 12.0), (17.5, 20.0), (17.5, 4.0)]),
+        Icon::Home => {
+            painter.circle_stroke(at(12.0, 12.0), 8.0 * unit, stroke);
+        }
+        Icon::Recents => square(5.0, 5.0, 14.0, 14.0),
+        Icon::More => {
+            for x in [5.0, 12.0, 19.0] {
+                painter.circle_filled(at(x, 12.0), 1.8 * unit, color);
+            }
+        }
+    }
+}
+
+fn touch(session: &Session, ui: &Ui, r: &egui::Response, rect: Rect) {
+    let place = |p: Pos2| pos2((p.x - rect.left()) / rect.width(), (p.y - rect.top()) / rect.height());
+    if r.is_pointer_button_down_on() {
+        r.request_focus();
+        let (moved, pressed) = ui.input(|i| (i.pointer.delta() != Vec2::ZERO, i.pointer.any_pressed()));
+        if let Some(p) = r.interact_pointer_pos().filter(|_| moved || pressed) {
+            session.send(Action::Touch { at: place(p), down: true });
+        }
+    } else if r.clicked() || r.drag_stopped() {
+        r.request_focus();
+        if let Some(p) = r.interact_pointer_pos() {
+            session.send(Action::Touch { at: place(p), down: false });
+        }
+    }
+}
+
+fn keyboard(session: &Session, ui: &Ui, r: &egui::Response) {
+    if !r.has_focus() {
+        return;
+    }
+    // Tab, arrows and Escape belong to the device while it has the focus.
+    let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+    ui.memory_mut(|m| m.set_focus_lock_filter(r.id, filter));
+    for event in ui.input(|i| i.events.clone()) {
+        match event {
+            egui::Event::Text(t) | egui::Event::Paste(t) => {
+                session.send(Action::Text(t));
+            }
+            egui::Event::Key { key, pressed: true, .. } => {
+                let name = match key {
+                    egui::Key::Enter => "Enter",
+                    egui::Key::Backspace => "Backspace",
+                    egui::Key::Delete => "Delete",
+                    egui::Key::Tab => "Tab",
+                    egui::Key::Escape => "GoBack",
+                    egui::Key::ArrowLeft => "ArrowLeft",
+                    egui::Key::ArrowRight => "ArrowRight",
+                    egui::Key::ArrowUp => "ArrowUp",
+                    egui::Key::ArrowDown => "ArrowDown",
+                    _ => continue,
+                };
+                session.send(Action::Key(name));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_fits_the_picture_and_the_monitor() {
+        let phone = vec2(1080.0, 2400.0);
+        assert_eq!(picture_size(phone, 760.0, None), vec2(342.0, 760.0));
+        let turned = window_size(picture_size(phone.yx(), 760.0, None));
+        assert_eq!(turned, vec2(828.0, BAR.y), "a flat picture still leaves room for the toolbar");
+        let small = window_size(picture_size(phone, 760.0, Some(vec2(1280.0, 720.0))));
+        assert!(small.y <= 720.0 * 0.88 + 0.1 && small.y > 600.0, "{small}");
+    }
+}

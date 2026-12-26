@@ -111,6 +111,11 @@ impl Store {
         self.config_dir.join("avd")
     }
 
+    /// Where the engine writes while a device runs.
+    pub fn log_file(&self, name: &str) -> PathBuf {
+        self.avd_home().join(format!("{name}.log"))
+    }
+
     pub fn devices(&self) -> Vec<Device> {
         let mut found: Vec<Device> = fs::read_dir(self.avd_home())
             .into_iter()

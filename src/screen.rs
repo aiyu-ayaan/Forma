@@ -12,11 +12,15 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 const SIDE: u32 = 1200;
 
 pub enum Action {
-    Touch { at: Pos2, down: bool },
+    Touch {
+        at: Pos2,
+        down: bool,
+    },
     Key(&'static str),
     Text(String),
     Layout(usize),
-    Rotate,
+    /// Quarter turns to the left; negative turns to the right.
+    Rotate(i32),
     Screenshot(PathBuf),
     Stop,
 }
@@ -30,7 +34,7 @@ pub struct View {
     pub layout: usize,
     pub booted: bool,
     /// At least one picture arrived.
-    shown: bool,
+    pub shown: bool,
     pub message: Option<String>,
     pub closed: bool,
 }
@@ -51,8 +55,9 @@ impl Session {
         Self { running, view, actions }
     }
 
-    pub fn send(&self, action: Action) {
-        let _ = self.actions.send(action);
+    /// False when the engine is no longer connected.
+    pub fn send(&self, action: Action) -> bool {
+        self.actions.send(action).is_ok()
     }
 }
 
@@ -157,8 +162,8 @@ async fn act(control: &mut Control, action: Action, view: &Mutex<View>, quarter:
             view.lock().unwrap().layout = l;
             Ok(())
         }
-        Action::Rotate => {
-            *quarter = (*quarter + 1) % 4;
+        Action::Rotate(turn) => {
+            *quarter = (*quarter + turn).rem_euclid(4);
             control.rotate(*quarter).await
         }
         Action::Screenshot(path) => {
