@@ -108,7 +108,7 @@ fn newest_first(mut images: Vec<Package>) -> Vec<Package> {
     images
 }
 
-fn numbers(api: &str) -> Vec<u32> {
+pub fn numbers(api: &str) -> Vec<u32> {
     api.split(['.', '-']).map_while(|p| p.parse().ok()).collect()
 }
 

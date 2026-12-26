@@ -1,13 +1,14 @@
 //! Resumable, checked downloads that end in an unpacked package.
 
-use crate::catalog::Package;
+use crate::catalog::{Catalog, Package};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use sha1::{Digest, Sha1};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,77 @@ impl Control {
     pub fn snapshot(&self) -> Progress {
         *self.progress.lock().unwrap()
     }
+}
+
+/// One running or finished download, shared by the window and the MCP server.
+#[derive(Default)]
+pub struct Job {
+    pub control: Control,
+    /// What is being installed right now; an image may bring the engine along.
+    pub current: Mutex<String>,
+    /// `None` while the job runs.
+    pub result: Mutex<Option<Result<(), String>>>,
+}
+
+#[derive(Clone, Default)]
+pub struct Jobs(Arc<Mutex<HashMap<String, Arc<Job>>>>);
+
+impl Jobs {
+    pub fn get(&self, id: &str) -> Option<Arc<Job>> {
+        self.0.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn all(&self) -> Vec<(String, Arc<Job>)> {
+        self.0.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Installs an image in the background, and the engine first when it is missing or old.
+    pub fn start(&self, store: &Store, catalog: &Catalog, id: &str) -> Result<()> {
+        let needed = needed(store, catalog, id)?;
+        for p in &needed {
+            let text = catalog.licences.get(&p.licence).context("Google's list has no licence text")?;
+            if !store.accepted(&p.licence, text) {
+                bail!("Accept Google's licence in the Forma window first ({})", p.licence);
+            }
+        }
+        let mut jobs = self.0.lock().unwrap();
+        if jobs.get(id).is_some_and(|j| j.result.lock().unwrap().is_none()) {
+            return Ok(());
+        }
+        let job = Arc::new(Job::default());
+        jobs.insert(id.into(), job.clone());
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let run = || {
+                for p in &needed {
+                    *job.current.lock().unwrap() = p.title();
+                    install(&store, p, &job.control)?;
+                }
+                anyhow::Ok(())
+            };
+            let result = run().map_err(|e| format!("{e:#}"));
+            *job.result.lock().unwrap() = Some(result);
+        });
+        Ok(())
+    }
+}
+
+/// The packages that must be installed before `id` can run, in order.
+pub fn needed(store: &Store, catalog: &Catalog, id: &str) -> Result<Vec<Package>> {
+    let image = catalog.find(id).with_context(|| format!("Google's list has no {id}"))?;
+    let engine = catalog.engine.as_ref().context("Google's list has no engine")?;
+    if image.min_engine > engine.revision {
+        bail!("{} needs a newer engine than Google's list offers", image.title());
+    }
+    let have = store.installed_revision(&engine.id).map(|r| crate::catalog::numbers(&r));
+    let mut list = Vec::new();
+    if have.is_none_or(|h| h < image.min_engine) {
+        list.push(engine.clone());
+    }
+    if image.id != engine.id {
+        list.push(image.clone());
+    }
+    Ok(list)
 }
 
 pub fn agent() -> ureq::Agent {

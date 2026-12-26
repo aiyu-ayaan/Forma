@@ -1,7 +1,12 @@
 mod catalog;
 mod download;
+mod mcp;
 mod store;
 
 fn main() -> anyhow::Result<()> {
-    Ok(())
+    match std::env::args().nth(1).as_deref() {
+        Some("mcp") => mcp::run(),
+        Some(other) => anyhow::bail!("Unknown command {other}. Use `forma` or `forma mcp`"),
+        None => Ok(()),
+    }
 }
