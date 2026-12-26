@@ -271,9 +271,9 @@ impl App {
                 ui.add_sized([ui.available_width(), 32.0], b).clicked()
             };
             ui.label(quiet("Layout"));
-            for (i, (name, ..)) in LAYOUTS.iter().enumerate() {
+            for (i, name) in LAYOUTS.iter().map(|l| l.name).enumerate() {
                 let on = i == layout;
-                let text = if on { RichText::new(*name).color(INK).strong() } else { RichText::new(*name) };
+                let text = if on { RichText::new(name).color(INK).strong() } else { RichText::new(name) };
                 if wide(ui, text, on) && !on {
                     session.send(Action::Layout(i));
                 }
@@ -568,7 +568,9 @@ impl App {
             let asked = self.shared.disk.lock().unwrap().delete_requests.first().cloned();
             self.dialog = asked.map(|name| Dialog::Delete { name });
         }
-        let Some(mut dialog) = self.dialog.take() else { return };
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
         let mut open = true;
         let modal = Frame::window(&ctx.global_style()).inner_margin(24).corner_radius(14);
         let response = egui::Modal::new(egui::Id::unique("dialog")).frame(modal).show(ctx, |ui| {
@@ -649,7 +651,8 @@ fn touch(session: &Session, ui: &Ui, r: &egui::Response, rect: egui::Rect) {
         if let Some(p) = r.interact_pointer_pos().filter(|_| moved || pressed) {
             session.send(Action::Touch { at: place(p), down: true });
         }
-    } else if ui.input(|i| i.pointer.any_released()) && (r.clicked() || r.drag_stopped()) {
+    } else if r.clicked() || r.drag_stopped() {
+        r.request_focus();
         if let Some(p) = r.interact_pointer_pos() {
             session.send(Action::Touch { at: place(p), down: false });
         }

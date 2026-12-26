@@ -185,7 +185,7 @@ impl Server {
                         entry["adb_serial"] = json!(r.serial);
                         if let Ok(mut c) = Control::connect(r).await {
                             entry["booted"] = json!(c.booted().await.ok());
-                            entry["layout"] = json!(c.layout().await.ok().and_then(|l| LAYOUTS.get(l)).map(|l| l.0));
+                            entry["layout"] = json!(c.layout().await.ok().and_then(|l| LAYOUTS.get(l)).map(|l| l.name));
                         }
                     }
                     list.push(entry);
@@ -233,10 +233,10 @@ impl Server {
             async {
                 let layout = LAYOUTS
                     .iter()
-                    .position(|l| l.0.eq_ignore_ascii_case(&p.layout))
+                    .position(|l| l.name.eq_ignore_ascii_case(&p.layout))
                     .context("Use phone, foldable, tablet or desktop")?;
                 self.control(&p.device).await?.set_layout(layout).await?;
-                Ok(json!({"layout": LAYOUTS[layout].0}))
+                Ok(json!({"layout": LAYOUTS[layout].name}))
             }
             .await,
         )

@@ -162,7 +162,7 @@ impl Store {
                  hw.keyboard=yes\nhw.mainKeys=no\nhw.camera.back=emulated\nhw.camera.front=emulated\nhw.gps=no\n\
                  hw.gsmModem=no\nhw.audioInput=no\nhw.initialOrientation=portrait\nhw.device.name=resizable\n\
                  hw.device.manufacturer=Generic\nhw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n\
-                 hw.resizable.configs=phone-0-1080-2400-420, foldable-1-2208-1840-420, tablet-2-1920-1200-240, desktop-3-1920-1080-160\n\
+                 hw.resizable.configs=phone-0-1080-2400-420, foldable-1-2208-1840-420, tablet-2-1920-1200-240\n\
                  image.sysdir.1=system-images/{target}/{tag}/{abi}/\ntag.id={tag}\nPlayStore.enabled={}\n\
                  showDeviceFrame=no\nfastboot.forceColdBoot=no\n",
                 if tag.contains("playstore") { "yes" } else { "no" }

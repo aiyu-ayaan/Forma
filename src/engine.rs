@@ -3,7 +3,7 @@
 use crate::store::{Device, Store, read_ini};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tonic::metadata::MetadataValue;
@@ -18,9 +18,28 @@ pub mod api {
 use api::emulator_controller_client::EmulatorControllerClient;
 use api::keyboard_event::KeyEventType;
 
-/// Name, width and height of each layout, in the order of the engine's display modes.
-pub const LAYOUTS: [(&str, i32, i32); 4] =
-    [("Phone", 1080, 2400), ("Foldable", 2208, 1840), ("Tablet", 1920, 1200), ("Desktop", 1920, 1080)];
+pub struct Layout {
+    pub name: &'static str,
+    /// The engine's display mode.
+    mode: i32,
+    pub width: i32,
+    pub height: i32,
+    density: i32,
+    /// A smaller area that Android uses inside that mode.
+    area: Option<&'static str>,
+}
+
+const fn layout(name: &'static str, mode: i32, width: i32, height: i32, density: i32) -> Layout {
+    Layout { name, mode, width, height, density, area: None }
+}
+
+/// Engine 37.3 ignores the desktop mode it still lists, so Desktop is the tablet mode with a 16:9 area.
+pub const LAYOUTS: [Layout; 4] = [
+    layout("Phone", 0, 1080, 2400, 420),
+    layout("Foldable", 1, 2208, 1840, 420),
+    layout("Tablet", 2, 1920, 1200, 240),
+    Layout { area: Some("1920x1080"), ..layout("Desktop", 2, 1920, 1200, 160) },
+];
 
 /// A device that runs now, as the engine itself announces it to programs of the same user.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,9 +70,7 @@ pub fn running(devices: &[Device]) -> Vec<Running> {
             let pid: u32 = path.file_stem()?.to_str()?.strip_prefix("pid_")?.parse().ok()?;
             let ini = read_ini(&path);
             let name = ini.get("avd.id").or(ini.get("avd.name"))?;
-            devices
-                .iter()
-                .find(|d| &d.name == name && ini.get("avd.dir").is_some_and(|p| d.dir == PathBuf::from(p)))?;
+            devices.iter().find(|d| &d.name == name && ini.get("avd.dir").is_some_and(|p| d.dir == Path::new(p)))?;
             // A crashed engine leaves its file behind.
             if cfg!(target_os = "linux") && !PathBuf::from(format!("/proc/{pid}")).exists() {
                 return None;
@@ -95,8 +112,11 @@ pub fn start(store: &Store, name: &str) -> Result<Running> {
     let log = store.avd_home().join(format!("{name}.log"));
     let out = File::create(&log)?;
     let mut command = Command::new(exe);
+    // Without its window code the engine cannot change the layout, so it is loaded but stays hidden.
+    let screen = ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some());
+    let window = if cfg!(target_os = "linux") && !screen { "-no-window" } else { "-qt-hide-window" };
     command
-        .args(["-avd", name, "-no-window", "-grpc-use-token", "-no-metrics", "-no-boot-anim"])
+        .args(["-avd", name, window, "-grpc-use-token", "-no-metrics", "-no-boot-anim"])
         .args(["-crash-report-mode", "never"])
         .env("ANDROID_HOME", &sdk)
         .env("ANDROID_SDK_ROOT", &sdk)
@@ -131,9 +151,9 @@ fn last_error(log: &str) -> String {
     find("FATAL").or(find("ERROR")).or(log.lines().last()).unwrap_or("It gave no reason").into()
 }
 
-type Auth = Box<dyn FnMut(Request<()>) -> Result<Request<()>, Status> + Send>;
+type Auth = Box<dyn FnMut(Request<()>) -> Result<Request<()>, Status> + Send + Sync>;
 
-pub struct Control(EmulatorControllerClient<InterceptedService<Channel, Auth>>);
+pub struct Control(EmulatorControllerClient<InterceptedService<Channel, Auth>>, Running);
 
 impl Control {
     pub async fn connect(r: &Running) -> Result<Self> {
@@ -147,7 +167,10 @@ impl Control {
             request.metadata_mut().insert("authorization", token.clone());
             Ok(request)
         });
-        Ok(Self(EmulatorControllerClient::with_interceptor(channel, auth).max_decoding_message_size(64 << 20)))
+        Ok(Self(
+            EmulatorControllerClient::with_interceptor(channel, auth).max_decoding_message_size(64 << 20),
+            r.clone(),
+        ))
     }
 
     pub async fn booted(&mut self) -> Result<bool> {
@@ -200,13 +223,35 @@ impl Control {
         Ok(())
     }
 
+    /// Position in `LAYOUTS`.
     pub async fn layout(&mut self) -> Result<usize> {
-        Ok(self.0.get_display_mode(()).await?.into_inner().value as usize)
+        let mode = self.0.get_display_mode(()).await?.into_inner().value;
+        let size = self.shell("wm size".into()).await.unwrap_or_default();
+        let fits = |l: &Layout| l.mode == mode && l.area.is_none_or(|a| size.contains(a));
+        // Desktop comes last and shares its mode with Tablet.
+        LAYOUTS.iter().rposition(fits).context("The engine reports an unknown layout")
     }
 
+    /// The engine changes only its side of the screen; Android has to change to the same size.
     pub async fn set_layout(&mut self, layout: usize) -> Result<()> {
-        self.0.set_display_mode(api::DisplayMode { value: layout as i32 }).await?;
+        let l = LAYOUTS.get(layout).context("There is no such layout")?;
+        self.0.set_display_mode(api::DisplayMode { value: l.mode }).await?;
+        // 60.000004 is the rate Android lists for these modes; "0 false" keeps the change out of its settings.
+        self.shell(format!(
+            "cmd display set-user-preferred-display-mode {} {} 60.000004 0 false; wm size {}; wm density {}",
+            l.width,
+            l.height,
+            l.area.unwrap_or("reset"),
+            l.density
+        ))
+        .await?;
         Ok(())
+    }
+
+    async fn shell(&self, command: String) -> Result<String> {
+        let running = self.1.clone();
+        let out = tokio::task::spawn_blocking(move || adb(&running, &["shell", &command])).await??;
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// Turns the device; `quarter` counts quarter turns to the left.
@@ -221,6 +266,8 @@ impl Control {
     }
 
     pub async fn shut_down(&mut self) -> Result<()> {
+        // The engine always starts as a phone, so Android must not wake up in another layout.
+        let _ = self.set_layout(0).await;
         self.0.set_vm_state(api::VmRunState { state: api::vm_run_state::RunState::Shutdown as i32 }).await?;
         Ok(())
     }

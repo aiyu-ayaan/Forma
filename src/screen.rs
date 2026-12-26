@@ -1,6 +1,6 @@
 //! Live connection between the window and one running device.
 
-use crate::engine::{Control, LAYOUTS, Running};
+use crate::engine::{Control, LAYOUTS, Layout, Running};
 use anyhow::Result;
 use eframe::egui::{ColorImage, Context, Pos2};
 use std::path::PathBuf;
@@ -29,6 +29,8 @@ pub struct View {
     turned: i32,
     pub layout: usize,
     pub booted: bool,
+    /// At least one picture arrived.
+    shown: bool,
     pub message: Option<String>,
     pub closed: bool,
 }
@@ -57,7 +59,6 @@ impl Session {
 async fn picture(running: Running, view: Arc<Mutex<View>>, ctx: Context) {
     let run = async {
         let mut control = Control::connect(&running).await?;
-        view.lock().unwrap().layout = control.layout().await.unwrap_or(0);
         let mut frames = control.screen(SIDE).await?;
         while let Some(image) = frames.message().await? {
             let Some(format) = image.format else { continue };
@@ -69,6 +70,7 @@ async fn picture(running: Running, view: Arc<Mutex<View>>, ctx: Context) {
             {
                 let mut v = view.lock().unwrap();
                 v.frame = Some(frame);
+                v.shown = true;
                 v.turned = format.rotation.map_or(0, |r| r.rotation);
             }
             ctx.request_repaint();
@@ -81,9 +83,11 @@ async fn picture(running: Running, view: Arc<Mutex<View>>, ctx: Context) {
     let result = run.await;
     let mut v = view.lock().unwrap();
     v.closed = true;
-    if let Err(e) = result {
-        v.message = Some(format!("The connection to the device ended: {e:#}"));
-    }
+    // An engine that stops cuts the stream; that is no error once pictures have arrived.
+    v.message = Some(match result {
+        Err(e) if !v.shown => format!("The screen of {} could not open: {e:#}", running.name),
+        _ => format!("{} stopped", running.name),
+    });
     ctx.request_repaint();
 }
 
@@ -102,6 +106,10 @@ async fn input(running: Running, view: Arc<Mutex<View>>, ctx: Context, mut actio
                 a = actions.recv() => match a { Some(a) => a, None => return },
                 _ = tick.tick(), if !view.lock().unwrap().booted => {
                     if control.booted().await.unwrap_or(false) {
+                        // After a crash Android can still have the size of another layout.
+                        let layout = control.layout().await.unwrap_or(0);
+                        let _ = control.set_layout(layout).await;
+                        view.lock().unwrap().layout = layout;
                         view.lock().unwrap().booted = true;
                         ctx.request_repaint();
                     }
@@ -135,6 +143,11 @@ async fn act(control: &mut Control, action: Action, view: &Mutex<View>, quarter:
                 let v = view.lock().unwrap();
                 device_point(at, v.turned, v.layout)
             };
+            if !down {
+                // Android ignores a tap whose press and release arrive at the same moment.
+                control.touch(x, y, true).await?;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
             control.touch(x, y, down).await
         }
         Action::Key(k) => control.key(k).await,
@@ -160,7 +173,7 @@ async fn act(control: &mut Control, action: Action, view: &Mutex<View>, quarter:
 
 /// From a place in the picture (0 to 1) to pixels of the upright screen.
 fn device_point(at: Pos2, turned: i32, layout: usize) -> (i32, i32) {
-    let (_, w, h) = LAYOUTS[layout.min(LAYOUTS.len() - 1)];
+    let Layout { width: w, height: h, .. } = LAYOUTS[layout.min(LAYOUTS.len() - 1)];
     let (u, v) = match turned {
         1 => (1.0 - at.y, at.x),
         2 => (1.0 - at.x, 1.0 - at.y),
@@ -178,7 +191,7 @@ mod tests {
     #[test]
     fn touches_stay_on_the_screen_and_follow_the_layout() {
         assert_eq!(device_point(Pos2::new(0.5, 0.5), 0, 0), (540, 1200));
-        assert_eq!(device_point(Pos2::new(1.0, 1.0), 0, 3), (1919, 1079));
+        assert_eq!(device_point(Pos2::new(1.0, 1.0), 0, 3), (1919, 1199));
         assert_eq!(device_point(Pos2::new(-1.0, 2.0), 0, 0), (0, 2399));
     }
 }
