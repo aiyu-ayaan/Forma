@@ -1,4 +1,4 @@
-# Forma
+<img src="assets/logo/forma-horizontal.svg" alt="Forma" width="320">
 
 A desktop app that downloads Android system images, runs them and shows the device in its own window. Written in Rust for Linux and Windows.
 
