@@ -31,12 +31,23 @@ pub struct View {
     pub frame: Option<ColorImage>,
     /// Quarter turns of the picture against the upright screen.
     turned: i32,
+    /// Quarter turns of the device itself, to the left.
+    held: i32,
     pub layout: usize,
+    /// The picture changed its size, maybe because another program set a layout.
+    resized: bool,
     pub booted: bool,
     /// At least one picture arrived.
     pub shown: bool,
     pub message: Option<String>,
     pub closed: bool,
+}
+
+impl View {
+    /// Something about the device is not known yet.
+    fn waits(&self) -> bool {
+        !self.booted || self.resized
+    }
 }
 
 pub struct Session {
@@ -65,6 +76,7 @@ async fn picture(running: Running, view: Arc<Mutex<View>>, ctx: Context) {
     let run = async {
         let mut control = Control::connect(&running).await?;
         let mut frames = control.screen(SIDE).await?;
+        let mut last = [0; 2];
         while let Some(image) = frames.message().await? {
             let Some(format) = image.format else { continue };
             let size = [format.width as usize, format.height as usize];
@@ -75,7 +87,10 @@ async fn picture(running: Running, view: Arc<Mutex<View>>, ctx: Context) {
             {
                 let mut v = view.lock().unwrap();
                 v.frame = Some(frame);
+                v.resized |= last != size;
+                last = size;
                 v.shown = true;
+                v.held = format.rotation.map_or(0, |r| (r.z_axis / 90.0).round() as i32);
                 v.turned = format.rotation.map_or(0, |r| r.rotation);
             }
             ctx.request_repaint();
@@ -101,7 +116,7 @@ async fn input(running: Running, view: Arc<Mutex<View>>, ctx: Context, mut actio
         Ok(c) => c,
         Err(_) => return,
     };
-    let mut quarter = 0;
+    let mut quarter = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut waiting = None;
     loop {
@@ -109,15 +124,20 @@ async fn input(running: Running, view: Arc<Mutex<View>>, ctx: Context, mut actio
             Some(a) => a,
             None => tokio::select! {
                 a = actions.recv() => match a { Some(a) => a, None => return },
-                _ = tick.tick(), if !view.lock().unwrap().booted => {
-                    if control.booted().await.unwrap_or(false) {
+                _ = tick.tick(), if view.lock().unwrap().waits() => {
+                    if view.lock().unwrap().booted {
+                        view.lock().unwrap().resized = false;
+                        if let Ok(layout) = control.layout().await {
+                            view.lock().unwrap().layout = layout;
+                        }
+                    } else if control.booted().await.unwrap_or(false) {
                         // After a crash Android can still have the size of another layout.
                         let layout = control.layout().await.unwrap_or(0);
                         let _ = control.set_layout(layout).await;
                         view.lock().unwrap().layout = layout;
                         view.lock().unwrap().booted = true;
-                        ctx.request_repaint();
                     }
+                    ctx.request_repaint();
                     continue;
                 }
             },
@@ -141,7 +161,7 @@ async fn input(running: Running, view: Arc<Mutex<View>>, ctx: Context, mut actio
     }
 }
 
-async fn act(control: &mut Control, action: Action, view: &Mutex<View>, quarter: &mut i32) -> Result<()> {
+async fn act(control: &mut Control, action: Action, view: &Mutex<View>, quarter: &mut Option<i32>) -> Result<()> {
     match action {
         Action::Touch { at, down } => {
             let (x, y) = {
@@ -163,8 +183,9 @@ async fn act(control: &mut Control, action: Action, view: &Mutex<View>, quarter:
             Ok(())
         }
         Action::Rotate(turn) => {
-            *quarter = (*quarter + turn).rem_euclid(4);
-            control.rotate(*quarter).await
+            // A device from a saved state can already be turned.
+            let held = quarter.unwrap_or_else(|| view.lock().unwrap().held);
+            control.rotate(quarter.insert((held + turn).rem_euclid(4)).to_owned()).await
         }
         Action::Screenshot(path) => {
             let png = control.screenshot().await?;

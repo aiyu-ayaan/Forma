@@ -301,9 +301,10 @@ impl Server {
             async {
                 let layout = p.layout.as_deref().map(layout_number).transpose()?;
                 let wait = p.wait_for_boot || layout.is_some();
-                let (mode, r) = (p.mode, tokio::task::spawn_blocking(move || start(&p)).await??);
+                let r = tokio::task::spawn_blocking(move || start(&p)).await??;
+                let open = window::is_open(&Store::open()?, &r.name);
                 let mut answer = json!({"started": r.name, "adb_serial": r.serial, "booted": false,
-                    "mode": match mode { Mode::Headless => "headless", Mode::Window => "window" }});
+                    "mode": if open { "window" } else { "headless" }});
                 if wait {
                     let mut c = Control::connect(&r).await?;
                     let began = std::time::Instant::now();
