@@ -171,7 +171,8 @@ fn fetch(package: &Package, part: &Path, control: &Control) -> Result<()> {
     let mut have = part.metadata().map_or(0, |m| m.len());
     control.update(|p| *p = Progress { done: have, total: package.size, ..Default::default() });
     if have < package.size {
-        let mut request = agent().get(&package.url);
+        // Google otherwise answers with gzip, and a range of a gzip stream cannot be unpacked.
+        let mut request = agent().get(&package.url).header("Accept-Encoding", "identity");
         if have > 0 {
             request = request.header("Range", format!("bytes={have}-"));
         }
@@ -276,7 +277,8 @@ mod tests {
         fs::write(&part, "he").unwrap();
         let (url, server) = serve(b"hello");
         fetch(&package(url, 5, HELLO_SHA1), &part, &Control::default()).unwrap();
-        assert!(server.join().unwrap().contains("range: bytes=2-"));
+        let request = server.join().unwrap();
+        assert!(request.contains("range: bytes=2-") && request.contains("accept-encoding: identity"), "{request}");
         assert_eq!(fs::read(&part).unwrap(), b"hello");
         fs::remove_file(part).unwrap();
     }
