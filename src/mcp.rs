@@ -214,7 +214,7 @@ impl Server {
         )
     }
 
-    /// Stop a running device. Its state is saved.
+    /// Stop a running device. Its state is saved, unless the user turned that off in Forma.
     #[tool]
     async fn stop_device(&self, Parameters(p): Parameters<Name>) -> Result<String, String> {
         text(

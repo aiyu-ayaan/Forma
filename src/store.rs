@@ -19,12 +19,19 @@ pub struct Settings {
     pub devices_dir: PathBuf,
     /// Licence id to the SHA-1 of the text that was accepted.
     pub accepted: BTreeMap<String, String>,
+    /// Keep what runs on a device when it stops, so the next start continues there.
+    pub save_state: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         let data = dirs().map_or_else(|| PathBuf::from("forma"), |d| d.data_local_dir().to_path_buf());
-        Self { images_dir: data.join("images"), devices_dir: data.join("devices"), accepted: BTreeMap::new() }
+        Self {
+            images_dir: data.join("images"),
+            devices_dir: data.join("devices"),
+            accepted: BTreeMap::new(),
+            save_state: true,
+        }
     }
 }
 
@@ -188,6 +195,15 @@ impl Store {
         Ok(())
     }
 
+    /// Removes the saved state, not the apps and files. A later start would otherwise go back to that old moment
+    /// and lose everything written since.
+    pub fn forget_state(&self, device: &Device) -> Result<()> {
+        match fs::remove_dir_all(device.dir.join("snapshots/default_boot")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("Cannot remove the old saved state"),
+            _ => Ok(()),
+        }
+    }
+
     /// Asks the user, in the app, to allow deleting a device. Used by the MCP server.
     pub fn request_delete(&self, name: &str) -> Result<()> {
         self.device(name)?;
@@ -252,6 +268,11 @@ mod tests {
         assert!(s.create_device("ONE", IMAGE).is_err());
         assert_eq!(s.devices(), vec![d.clone()]);
         assert_eq!(read_ini(&d.dir.join("config.ini"))["hw.camera.back"], "emulated");
+        let state = d.dir.join("snapshots/default_boot");
+        fs::create_dir_all(&state).unwrap();
+        s.forget_state(&d).unwrap();
+        s.forget_state(&d).unwrap();
+        assert!(!state.exists() && d.dir.join("config.ini").exists(), "only the saved state goes");
         s.request_delete("one").unwrap();
         assert!(s.delete_requested("one") && d.dir.exists(), "a request deletes nothing");
         s.delete_device("one").unwrap();
@@ -265,6 +286,18 @@ mod tests {
         s.accept("l", "terms").unwrap();
         let again = Store::open_at(root.join("config")).unwrap();
         assert!(again.accepted("l", "terms") && !again.accepted("l", "new terms"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn older_settings_keep_saving_the_state() {
+        let (mut s, root) = store("state");
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(root.join("config/settings.json"), r#"{"accepted": {}}"#).unwrap();
+        assert!(Store::open_at(root.join("config")).unwrap().settings.save_state);
+        s.settings.save_state = false;
+        s.save().unwrap();
+        assert!(!Store::open_at(root.join("config")).unwrap().settings.save_state);
         fs::remove_dir_all(root).unwrap();
     }
 

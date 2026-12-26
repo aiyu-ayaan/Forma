@@ -109,6 +109,9 @@ pub fn start(store: &Store, name: &str) -> Result<Running> {
     for d in ["platforms", "platform-tools"] {
         fs::create_dir_all(sdk.join(d))?;
     }
+    if !store.settings.save_state {
+        store.forget_state(&device)?;
+    }
     let log = store.avd_home().join(format!("{name}.log"));
     let out = File::create(&log)?;
     let mut command = Command::new(exe);
@@ -118,6 +121,7 @@ pub fn start(store: &Store, name: &str) -> Result<Running> {
     command
         .args(["-avd", name, window, "-grpc-use-token", "-no-metrics", "-no-boot-anim"])
         .args(["-crash-report-mode", "never"])
+        .args((!store.settings.save_state).then_some("-no-snapshot"))
         .env("ANDROID_HOME", &sdk)
         .env("ANDROID_SDK_ROOT", &sdk)
         .env("ANDROID_AVD_HOME", store.avd_home())
@@ -268,6 +272,8 @@ impl Control {
     pub async fn shut_down(&mut self) -> Result<()> {
         // The engine always starts as a phone, so Android must not wake up in another layout.
         let _ = self.set_layout(0).await;
+        // Without a saved state the engine stops like a pulled plug, so Android writes its files first.
+        let _ = self.shell("sync".into()).await;
         self.0.set_vm_state(api::VmRunState { state: api::vm_run_state::RunState::Shutdown as i32 }).await?;
         Ok(())
     }

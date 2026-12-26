@@ -549,6 +549,19 @@ impl App {
             }
         });
         card(ui, false, |ui| {
+            let mut store = self.store.lock().unwrap();
+            let text = RichText::new("Save the state of a device when it stops").strong();
+            if ui.checkbox(&mut store.settings.save_state, text).changed()
+                && let Err(e) = store.save()
+            {
+                self.say(format!("{e:#}"));
+            }
+            ui.label(
+                quiet("On: open apps continue where they were, and the start is fast. Off: Android boots fresh. Your apps and files stay either way. Counts from the next start.")
+                    .small(),
+            );
+        });
+        card(ui, false, |ui| {
             ui.label(RichText::new("Control Forma from an AI client").strong());
             ui.label(quiet("Add this command as an MCP server. It works on this computer only."));
             let exe = std::env::current_exe().map_or("forma".into(), |p| p.display().to_string());
