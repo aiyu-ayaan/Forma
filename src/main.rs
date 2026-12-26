@@ -1,6 +1,7 @@
 mod app;
 mod catalog;
 mod download;
+mod engine;
 mod mcp;
 mod store;
 
