@@ -1,7 +1,7 @@
 //! Live connection between the window and one running device.
 
 use crate::engine::{Control, LAYOUTS, Layout, Running};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use eframe::egui::{ColorImage, Context, Pos2};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -114,7 +114,10 @@ async fn picture(running: Running, view: Arc<Mutex<View>>, ctx: Context) {
 async fn input(running: Running, view: Arc<Mutex<View>>, ctx: Context, mut actions: UnboundedReceiver<Action>) {
     let mut control = match Control::connect(&running).await {
         Ok(c) => c,
-        Err(_) => return,
+        Err(e) => {
+            view.lock().unwrap().message = Some(format!("{e:#}"));
+            return ctx.request_repaint();
+        }
     };
     let mut quarter = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -125,17 +128,11 @@ async fn input(running: Running, view: Arc<Mutex<View>>, ctx: Context, mut actio
             None => tokio::select! {
                 a = actions.recv() => match a { Some(a) => a, None => return },
                 _ = tick.tick(), if view.lock().unwrap().waits() => {
-                    if view.lock().unwrap().booted {
-                        view.lock().unwrap().resized = false;
-                        if let Ok(layout) = control.layout().await {
-                            view.lock().unwrap().layout = layout;
-                        }
-                    } else if control.booted().await.unwrap_or(false) {
-                        // After a crash Android can still have the size of another layout.
-                        let layout = control.layout().await.unwrap_or(0);
-                        let _ = control.set_layout(layout).await;
-                        view.lock().unwrap().layout = layout;
-                        view.lock().unwrap().booted = true;
+                    // While the engine loads a saved state it can drop a question without an answer.
+                    if in_time(4, look(&mut control, &view)).await.is_err() {
+                        eprintln!("The engine did not answer yet, asking again");
+                        let mut v = view.lock().unwrap();
+                        v.resized |= v.booted;
                     }
                     ctx.request_repaint();
                     continue;
@@ -154,11 +151,35 @@ async fn input(running: Running, view: Arc<Mutex<View>>, ctx: Context, mut actio
                 Err(_) => break,
             }
         }
-        if let Err(e) = act(&mut control, action, &view, &mut quarter).await {
+        // The stop may take long, because it saves. Nothing else may hold up the buttons.
+        let limit = if matches!(action, Action::Stop) { 120 } else { 10 };
+        if let Err(e) = in_time(limit, act(&mut control, action, &view, &mut quarter)).await {
             view.lock().unwrap().message = Some(format!("{e:#}"));
             ctx.request_repaint();
         }
     }
+}
+
+async fn in_time(seconds: u64, work: impl Future<Output = Result<()>>) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(seconds), work).await.context("The engine does not answer")?
+}
+
+/// Learns what the window does not know yet.
+async fn look(control: &mut Control, view: &Mutex<View>) -> Result<()> {
+    if view.lock().unwrap().booted {
+        view.lock().unwrap().resized = false;
+        let layout = control.layout().await?;
+        view.lock().unwrap().layout = layout;
+    } else if control.booted().await? {
+        // After a crash Android can still have the size of another layout.
+        let layout = control.layout().await.unwrap_or(0);
+        let _ = control.set_layout(layout).await;
+        // A saved state can come from a turned device.
+        control.rotate(0).await?;
+        let mut v = view.lock().unwrap();
+        (v.layout, v.booted) = (layout, true);
+    }
+    Ok(())
 }
 
 async fn act(control: &mut Control, action: Action, view: &Mutex<View>, quarter: &mut Option<i32>) -> Result<()> {

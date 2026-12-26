@@ -105,6 +105,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let one_dash = |a: String| if a.starts_with("--") { a[1..].to_string() } else { a };
     let mut args = args.into_iter().map(one_dash).peekable();
     let mut start = Start::default();
+    let asked = args.peek().is_some_and(|a| a == "start");
     match args.peek().map(String::as_str) {
         None => return Ok(Command::Plain),
         Some("app") => return Ok(Command::Manager),
@@ -157,7 +158,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     if start.wipe {
         bail!("Which device? -wipe-data needs `-avd NAME`");
     }
-    if start.engine.is_empty() || start.no_window || start.no_snapshot {
+    if asked || start.engine.is_empty() || start.no_window || start.no_snapshot {
         return Ok(Command::Start(start));
     }
     Ok(Command::Engine(start.engine))
@@ -300,7 +301,7 @@ fn start(mut s: Start) -> Result<()> {
     let running = engine::start(&store, &s.name, true, &s.engine)?;
     eprintln!("{} runs as {}. Press Ctrl+C to stop it", running.name, running.serial);
     wait_until_gone(&running);
-    Ok(())
+    engine::check_end(&s.name, &store.log_file(&s.name))
 }
 
 /// Puts `forma` on the PATH and into the app menu at the first start, so no further step is needed.
@@ -490,6 +491,8 @@ mod tests {
         assert_eq!(read("list").unwrap(), Command::List);
         let capture = Capture { name: Some("one".into()), file: Some("a.webm".into()), seconds: Some(5) };
         assert_eq!(read("record one -o a.webm --time-limit 5").unwrap(), Command::Record(capture));
+        let port = Start { engine: vec!["-port".into(), "5560".into()], ..Default::default() };
+        assert_eq!(read("start -port 5560").unwrap(), Command::Start(port), "the default device");
         assert_eq!(read("scan").unwrap(), Command::Scan(None));
         assert_eq!(read("scan /data").unwrap(), Command::Scan(Some("/data".into())));
         assert_eq!(read("screenshot").unwrap(), Command::Screenshot(Capture::default()));

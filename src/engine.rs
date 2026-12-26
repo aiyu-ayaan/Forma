@@ -247,6 +247,29 @@ pub fn has_screen() -> bool {
     !cfg!(target_os = "linux") || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some())
 }
 
+/// An error if the engine ended without being asked to, for example after a crash.
+pub fn check_end(name: &str, log: &Path) -> Result<()> {
+    if ended_in_order(&fs::read_to_string(log).unwrap_or_default()) {
+        return Ok(());
+    }
+    bail!("{name} stopped unexpectedly. Start it again to continue. Details: {}", log.display())
+}
+
+/// A stop writes the first line at its begin. Saving writes the second at its begin and the third at its end.
+fn ended_in_order(log: &str) -> bool {
+    log.contains("to shutdown gracefully") && (!log.contains("Saving with gfxstream") || save_time(log).is_some())
+}
+
+/// From the log of the last run.
+pub fn last_save(log: &Path) -> Option<Duration> {
+    save_time(&fs::read_to_string(log).ok()?)
+}
+
+fn save_time(log: &str) -> Option<Duration> {
+    let (_, end) = log.rsplit_once("Saving snapshot 'default_boot' took ")?;
+    end.split(' ').next()?.parse().ok().map(Duration::from_millis)
+}
+
 fn last_error(log: &str) -> String {
     let find = |word: &str| log.lines().rev().find(|l| l.contains(word)).map(str::trim);
     find("FATAL").or(find("ERROR")).or(log.lines().last()).unwrap_or("It gave no reason").into()
@@ -372,6 +395,7 @@ impl Control {
         let _ = tokio::task::spawn_blocking(move || running.finish_recording()).await;
         // The engine always starts as a phone, so Android must not wake up in another layout, and it starts upright.
         let _ = self.set_layout(0).await;
+        let _ = self.rotate(0).await;
         // Without a saved state the engine stops like a pulled plug, so Android writes its files first.
         let _ = self.shell("sync".into()).await;
         self.0.set_vm_state(api::VmRunState { state: api::vm_run_state::RunState::Shutdown as i32 }).await?;
@@ -400,6 +424,16 @@ pub fn adb(r: &Running, args: &[&str]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_a_stop_from_a_crash() {
+        let stop = "INFO | Wait for emulator (pid 1) 20 seconds to shutdown gracefully before kill\n";
+        let half = format!("{stop}INFO | Saving with gfxstream=1\n");
+        let full = format!("{half}INFO | Saving snapshot 'default_boot' took 9197 ms\n");
+        assert!(ended_in_order(stop) && ended_in_order(&full));
+        assert!(!ended_in_order("INFO | Successfully loaded snapshot") && !ended_in_order(&half));
+        assert_eq!(save_time(&full), Some(Duration::from_millis(9197)));
+    }
 
     #[test]
     fn a_recording_moves_to_its_place_once() {

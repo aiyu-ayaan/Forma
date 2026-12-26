@@ -27,6 +27,7 @@ type Started = Arc<Mutex<Option<Result<Running, String>>>>;
 
 struct Window {
     name: String,
+    log: PathBuf,
     runtime: tokio::runtime::Runtime,
     started: Started,
     session: Option<Session>,
@@ -40,6 +41,11 @@ struct Window {
     /// The device is saving and stopping; the window closes after that.
     stopping: bool,
     leave: bool,
+    /// Since when the device saves and stops, by whatever cause.
+    ending: Option<Instant>,
+    /// How long that took the last time.
+    usual: Duration,
+    saves: bool,
     /// Set when the device has stopped, unlike a window that closes and leaves it running.
     stopped: Arc<Mutex<Option<Running>>>,
     /// Held as long as the window is open.
@@ -67,6 +73,9 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
         ..Default::default()
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let log = store.log_file(name);
+    let saves = store.settings.save_state;
+    let usual = engine::last_save(&log).unwrap_or(Duration::from_secs(12)) + Duration::from_secs(4);
     let name = name.to_string();
     let stopped = Arc::<Mutex<Option<Running>>>::default();
     let gone = stopped.clone();
@@ -84,6 +93,7 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
             });
             Ok(Box::new(Window {
                 name,
+                log,
                 runtime,
                 started,
                 session: None,
@@ -95,6 +105,9 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
                 notice: None,
                 stopping: false,
                 leave: false,
+                ending: None,
+                usual,
+                saves,
                 stopped,
                 _lock: lock,
             }))
@@ -175,14 +188,15 @@ impl Window {
             let message = v.message.take();
             if v.closed {
                 if v.shown {
-                    self.leave = true;
                     *self.stopped.lock().unwrap() = Some(session.running.clone());
+                    self.ending.get_or_insert_with(Instant::now);
                 } else {
                     self.error = message;
                 }
             } else if let Some(m) = message {
                 // A failed stop also reports here, and then closing must be possible again.
                 self.stopping = false;
+                self.ending = None;
                 self.notice = Some((m, Instant::now()));
             }
             let frame = v.frame.take();
@@ -208,17 +222,33 @@ impl Window {
             let size = picture_size(t.resolution_vec2(), self.shown.max_elem(), monitor);
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size(size)));
         }
+        // The window stays until the state is saved, so everybody sees a stop, also one by an AI agent, and a crash.
+        if self.ending.is_some() && !self.leave && self.error.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            if self.stopped.lock().unwrap().as_ref().is_some_and(|r| !r.alive()) {
+                match engine::check_end(&self.name, &self.log) {
+                    Ok(()) => self.leave = true,
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+            }
+        }
         if self.leave {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 
-    /// Stops the device; the window closes when the engine is gone. A second click closes the window at once.
+    /// Stops the device; the window closes when the engine is gone.
     fn stop(&mut self) {
-        if self.stopping || self.error.is_some() {
+        // An engine that hangs must not hold the window forever.
+        let stuck = self.ending.is_some_and(|t| t.elapsed() > Duration::from_secs(60));
+        if self.error.is_some() || stuck {
             self.leave = true;
         }
+        if self.stopping || self.ending.is_some() {
+            return;
+        }
         self.stopping = true;
+        self.ending = Some(Instant::now());
         if self.session.as_ref().is_some_and(|s| !s.send(Action::Stop)) {
             self.leave = true;
         }
@@ -262,7 +292,11 @@ impl Window {
         }
         let state = match (&self.error, &self.notice) {
             (Some(e), _) => Some((e.clone(), RED, false)),
-            _ if self.stopping => Some(("Stopping".into(), QUIET, true)),
+            _ if self.ending.is_some() => {
+                let what = if self.saves { "Saving the state" } else { "Stopping" };
+                let outside = "Stopped from a terminal or by an AI agent.\n";
+                Some((format!("{}{what}", if self.stopping { "" } else { outside }), QUIET, true))
+            }
             (_, Some((text, _))) => Some((text.clone(), QUIET, false)),
             _ if !booted => Some(("Android is starting".into(), QUIET, true)),
             _ => None,
@@ -273,7 +307,12 @@ impl Window {
             area.interactable(false).show(ui.ctx(), |ui| {
                 ui.set_max_width(rect.width() - 20.0);
                 Frame::new().fill(CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
-                    if busy {
+                    if let (Some(since), true) = (self.ending, busy) {
+                        ui.label(RichText::new(text).color(color));
+                        // The engine reports no progress, so the last time is the measure.
+                        let part = (since.elapsed().as_secs_f32() / self.usual.as_secs_f32()).min(0.95);
+                        ui.add(egui::ProgressBar::new(part).fill(MINT).desired_height(6.0));
+                    } else if busy {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(RichText::new(text).color(color));
@@ -412,7 +451,7 @@ impl eframe::App for Window {
 /// Without a title bar the window itself moves with the frame and resizes at its edges.
 fn frame_controls(ui: &mut Ui, all: Rect) {
     const EDGE: f32 = 5.0;
-    let r = ui.interact(all, ui.scope_id().with("move"), Sense::drag());
+    let r = ui.interact(all, ui.scope_id().with("move"), Sense::click_and_drag());
     let Some(p) = r.interact_pointer_pos().or(r.hover_pos()) else { return };
     let (w, e) = (p.x < all.left() + EDGE, p.x > all.right() - EDGE);
     let (n, s) = (p.y < all.top() + EDGE, p.y > all.bottom() - EDGE);
@@ -430,8 +469,13 @@ fn frame_controls(ui: &mut Ui, all: Rect) {
     if let Some((_, cursor)) = edge {
         ui.ctx().set_cursor_icon(cursor);
     }
-    if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
-        ui.ctx().send_viewport_cmd(edge.map_or(ViewportCommand::StartDrag, |(d, _)| ViewportCommand::BeginResize(d)));
+    match edge {
+        Some((d, _)) if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) => {
+            ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(d));
+        }
+        // Not at the press: the desktop then takes the mouse, and a button would never see its release.
+        None if r.drag_started() => ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag),
+        _ => {}
     }
 }
 
@@ -461,7 +505,8 @@ enum Icon {
 }
 
 fn tool(ui: &mut Ui, icon: Icon, name: &str) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(BUTTON, Sense::click());
+    // Takes drags as well, or they would go to the frame below and move the window.
+    let (rect, r) = ui.allocate_exact_size(BUTTON, Sense::click_and_drag());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     let red = matches!(icon, Icon::Close) && r.hovered();
     let (fill, color) = match (r.is_pointer_button_down_on(), r.hovered() || r.has_focus()) {
