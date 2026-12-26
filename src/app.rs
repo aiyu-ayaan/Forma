@@ -64,6 +64,7 @@ pub struct App {
     logo: egui::TextureHandle,
     images_dir: String,
     devices_dir: String,
+    scan_dir: String,
 }
 
 pub fn run() -> Result<()> {
@@ -145,6 +146,7 @@ impl App {
             ctx: ctx.clone(),
             images_dir: store.settings.images_dir.display().to_string(),
             devices_dir: store.settings.devices_dir.display().to_string(),
+            scan_dir: String::new(),
             store: Arc::new(Mutex::new(store)),
             shared: Arc::default(),
             jobs: Jobs::default(),
@@ -451,6 +453,30 @@ impl App {
                         Ok(()) => "Saved".into(),
                         Err(e) => format!("{e:#}"),
                     });
+                }
+            }
+        });
+        card(ui, false, |ui| {
+            let label = ui.label(RichText::new("Find images and devices").strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.scan_dir)
+                    .hint_text("A folder of another Forma setup or an Android SDK")
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(label.id);
+            ui.label(quiet("Adds what is already there. Nothing is copied or downloaded.").small());
+            if ui.button("Scan").clicked() {
+                let folder = std::path::PathBuf::from(self.scan_dir.trim());
+                if folder.is_absolute() {
+                    let shared = self.shared.clone();
+                    self.background(move |store| {
+                        let found = store.scan(&folder)?;
+                        let text = if found.is_empty() { "Nothing new".into() } else { found.join("\n") };
+                        *shared.message.lock().unwrap() = Some(text);
+                        Ok(())
+                    });
+                } else {
+                    self.say("Enter the full path of the folder");
                 }
             }
         });

@@ -19,6 +19,7 @@ Forma runs Android devices in their own window.
   forma stop [NAME]       save and stop a device
   forma screenshot        save a picture of the screen
   forma record            record a video with sound until Ctrl+C, at most 4 hours
+  forma scan [FOLDER]     find images and devices that are already on a drive and add them
   forma app               open the window with devices, downloads and settings
   forma mcp               let an AI client control Forma
 
@@ -55,6 +56,8 @@ enum Command {
     Help,
     Version,
     List,
+    /// Without a folder: the ones from the settings.
+    Scan(Option<PathBuf>),
     /// Without a name: the only device that runs.
     Stop(Option<String>),
     Start(Start),
@@ -108,6 +111,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         Some("mcp") => return Ok(Command::Mcp),
         Some("help") => return Ok(Command::Help),
         Some("list") => return Ok(Command::List),
+        Some("scan") => return Ok(Command::Scan(args.nth(1).map(PathBuf::from))),
         Some("stop") => return Ok(Command::Stop(args.nth(1))),
         Some("screenshot") => {
             let c = parse_capture(args.skip(1))?;
@@ -175,6 +179,16 @@ pub fn run() -> Result<()> {
         Command::Version => {
             let engine = Store::open()?.installed_revision("emulator").unwrap_or("not installed".into());
             print(&format!("{TITLE} {}\nAndroid Emulator engine {engine}\n", env!("CARGO_PKG_VERSION")))
+        }
+        Command::Scan(folder) => {
+            let store = Store::open()?;
+            let folders =
+                folder.map_or(vec![store.settings.images_dir.clone(), store.settings.devices_dir.clone()], |f| vec![f]);
+            let mut found = Vec::new();
+            for folder in folders {
+                found.extend(store.scan(&folder)?);
+            }
+            print(&if found.is_empty() { "Nothing new\n".into() } else { found.join("\n") + "\n" })
         }
         Command::List => print(&Store::open()?.devices().iter().map(|d| format!("{}\n", d.name)).collect::<String>()),
         Command::Stop(name) => {
@@ -476,6 +490,8 @@ mod tests {
         assert_eq!(read("list").unwrap(), Command::List);
         let capture = Capture { name: Some("one".into()), file: Some("a.webm".into()), seconds: Some(5) };
         assert_eq!(read("record one -o a.webm --time-limit 5").unwrap(), Command::Record(capture));
+        assert_eq!(read("scan").unwrap(), Command::Scan(None));
+        assert_eq!(read("scan /data").unwrap(), Command::Scan(Some("/data".into())));
         assert_eq!(read("screenshot").unwrap(), Command::Screenshot(Capture::default()));
         assert_eq!(read("stop").unwrap(), Command::Stop(None));
         let named = Start { name: "one".into(), no_window: true, ..Default::default() };

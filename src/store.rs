@@ -59,11 +59,15 @@ pub struct Store {
 impl Store {
     pub fn open() -> Result<Self> {
         // FORMA_CONFIG_DIR keeps a second, separate setup, for example for tests.
-        let config_dir = match std::env::var_os("FORMA_CONFIG_DIR") {
-            Some(d) => d.into(),
-            None => dirs().context("No home folder found")?.config_dir().to_path_buf(),
-        };
-        Self::open_at(config_dir)
+        if let Some(dir) = std::env::var_os("FORMA_CONFIG_DIR") {
+            return Self::open_at(dir.into());
+        }
+        let store = Self::open_at(dirs().context("No home folder found")?.config_dir().to_path_buf())?;
+        // Devices that are in the folder already, for example after a new installation of the system.
+        if store.settings.devices_dir.is_dir() {
+            store.scan(&store.settings.devices_dir)?;
+        }
+        Ok(store)
     }
 
     fn open_at(config_dir: PathBuf) -> Result<Self> {
@@ -108,7 +112,11 @@ impl Store {
     }
 
     pub fn installed_revision(&self, id: &str) -> Option<String> {
-        fs::read_to_string(self.package_dir(id).ok()?.join(MARKER)).ok()
+        let dir = self.package_dir(id).ok()?;
+        // Android Studio's packages have only Google's own file.
+        fs::read_to_string(dir.join(MARKER))
+            .ok()
+            .or_else(|| read_ini(&dir.join("source.properties")).remove("Pkg.Revision"))
     }
 
     pub fn avd_home(&self) -> PathBuf {
@@ -154,11 +162,7 @@ impl Store {
 
     /// Creates a resizable device: one device that can be a phone, foldable, tablet or desktop.
     pub fn create_device(&self, name: &str, image: &str) -> Result<Device> {
-        if name.is_empty()
-            || name.len() > 40
-            || name.starts_with(['-', '.'])
-            || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
-        {
+        if !valid_name(name) {
             bail!("Use up to 40 letters, digits, dots, dashes or underscores for the name");
         }
         if self.devices().iter().any(|d| d.name.eq_ignore_ascii_case(name)) {
@@ -191,11 +195,74 @@ impl Store {
                 if tag.contains("playstore") { "yes" } else { "no" }
             ),
         )?;
+        self.register(name, image, &dir)?;
+        self.device(name)
+    }
+
+    fn register(&self, name: &str, image: &str, dir: &Path) -> Result<()> {
+        fs::create_dir_all(self.avd_home())?;
+        let target = image.split(';').nth(1).unwrap_or_default();
         write_atomic(
             &self.avd_home().join(format!("{name}.ini")),
             &format!("avd.ini.encoding=UTF-8\npath={}\ntarget={target}\nforma.image={image}\n", dir.display()),
-        )?;
-        self.device(name)
+        )
+    }
+
+    /// Finds the engine, images and devices in `folder` and adds the ones Forma does not know yet.
+    /// Nothing is copied, moved or changed there. Returns a line for each thing it found.
+    pub fn scan(&self, folder: &Path) -> Result<Vec<String>> {
+        let folder = folder.canonicalize().with_context(|| format!("Cannot open {}", folder.display()))?;
+        let mut report = Vec::new();
+        let mut open = vec![(folder, 0)];
+        while let Some((dir, depth)) = open.pop() {
+            if dir.join("config.ini").is_file() && dir.extension().is_some_and(|e| e == "avd") {
+                report.extend(self.adopt_device(&dir)?);
+            } else if let Some(id) = package_in(&dir) {
+                report.extend(self.adopt_package(&id, &dir)?);
+            } else if depth < 10 {
+                // Links are not followed, so a loop cannot trap the scan.
+                let below = fs::read_dir(&dir).into_iter().flatten().flatten();
+                open.extend(below.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| (e.path(), depth + 1)));
+            }
+        }
+        report.sort();
+        Ok(report)
+    }
+
+    fn adopt_device(&self, dir: &Path) -> Result<Option<String>> {
+        let ini = read_ini(&dir.join("config.ini"));
+        let name = dir.file_stem().and_then(|n| n.to_str()).unwrap_or_default();
+        let image = ini.get("image.sysdir.1").map(|p| p.trim_matches('/').replace('/', ";")).unwrap_or_default();
+        // Android Studio's devices lack the layouts, and Forma would write over their saved state.
+        let ours = ini.contains_key("hw.resizable.configs") && ini.get("AvdId").is_some_and(|id| id == name);
+        if !ours || !valid_name(name) || image.split(';').count() != 4 || self.package_dir(&image).is_err() {
+            return Ok(Some(format!("Skipped {}: Forma did not create it", dir.display())));
+        }
+        match self.devices().into_iter().find(|d| d.name.eq_ignore_ascii_case(name)) {
+            Some(d) if d.dir.canonicalize().is_ok_and(|known| known == dir) => return Ok(None),
+            Some(d) if d.dir.exists() => {
+                return Ok(Some(format!("Skipped {}: another device is named {name}", dir.display())));
+            }
+            _ => self.register(name, &image, dir)?,
+        }
+        Ok(Some(format!("Device {name}")))
+    }
+
+    fn adopt_package(&self, id: &str, dir: &Path) -> Result<Option<String>> {
+        let place = self.package_dir(id)?;
+        if self.installed_revision(id).is_some() {
+            return Ok(None);
+        }
+        // A link to a drive that is gone.
+        if place.is_symlink() {
+            fs::remove_file(&place)?;
+        }
+        fs::create_dir_all(place.parent().context("bad place")?)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir, &place).with_context(|| format!("Cannot link {}", place.display()))?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(dir, &place).with_context(|| format!("Cannot link {}", place.display()))?;
+        Ok(Some(if id == "emulator" { "Android Emulator engine".into() } else { format!("Image {id}") }))
     }
 
     /// Removes the device and its user data. Callers must have a click by the user.
@@ -243,6 +310,30 @@ pub fn capture_file(device: &str, extension: &str) -> PathBuf {
     let folder = folder.filter(|f| f.is_dir()).map_or_else(std::env::temp_dir, Path::to_path_buf);
     let seconds = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
     folder.join(format!("{device}-{seconds}.{extension}"))
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && !name.starts_with(['-', '.'])
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+}
+
+/// The id of the engine or image in exactly this folder.
+fn package_in(dir: &Path) -> Option<String> {
+    if !dir.join("source.properties").is_file() {
+        return None;
+    }
+    if dir.ends_with("emulator") {
+        return Some("emulator".into());
+    }
+    let parts: Vec<&str> = dir.iter().rev().take(4).filter_map(|p| p.to_str()).collect();
+    match parts[..] {
+        [abi, tag, target, "system-images"] if dir.join("system.img").is_file() => {
+            Some(format!("system-images;{target};{tag};{abi}"))
+        }
+        _ => None,
+    }
 }
 
 pub fn read_ini(path: &Path) -> BTreeMap<String, String> {
@@ -310,6 +401,46 @@ mod tests {
         s.delete_device("one").unwrap();
         assert!(s.devices().is_empty() && !d.dir.exists() && !s.delete_requested("one"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scan_finds_images_and_devices_of_another_setup() {
+        let (old, old_root) = store("scan-old");
+        for id in [IMAGE, "emulator"] {
+            let dir = old.package_dir(id).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("source.properties"), "Pkg.Revision=8\n").unwrap();
+            fs::write(dir.join("system.img"), "").unwrap();
+        }
+        let device = old.create_device("one", IMAGE).unwrap();
+        let foreign = old_root.join("Pixel.avd");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("config.ini"), "AvdId=Pixel\nimage.sysdir.1=system-images/a/b/c/\n").unwrap();
+
+        let (new, new_root) = store("scan-new");
+        let report = new.scan(&old_root).unwrap();
+        assert_eq!(report.len(), 4, "{report:?}");
+        assert_eq!(new.devices(), vec![Device { dir: device.dir.canonicalize().unwrap(), ..device.clone() }]);
+        assert_eq!(new.installed_revision(IMAGE).as_deref(), Some("8"));
+        assert_eq!(new.scan(&old_root).unwrap().len(), 1, "a second scan only repeats what it skipped");
+
+        // The folder moved, for example to another drive.
+        let moved = old_root.with_extension("moved");
+        fs::rename(&old_root, &moved).unwrap();
+        assert_eq!(new.installed_revision(IMAGE), None);
+        assert_eq!(new.scan(&moved).unwrap().len(), 4);
+        assert!(new.devices()[0].dir.exists() && new.installed_revision(IMAGE).is_some());
+        // A new download replaces only the link.
+        fs::remove_dir_all(new.package_dir(IMAGE).unwrap()).unwrap();
+        assert!(
+            moved
+                .join("images/sdk/system-images")
+                .join("android-37.2/google_apis_playstore/x86_64/system.img")
+                .exists()
+        );
+        fs::remove_dir_all(moved).unwrap();
+        fs::remove_dir_all(new_root).unwrap();
     }
 
     #[test]

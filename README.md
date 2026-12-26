@@ -61,6 +61,7 @@ forma list               # show your devices
 forma stop               # save and stop the running device; add its name if several run
 forma screenshot         # save a picture of the screen in your Pictures folder
 forma record             # record a video with sound until Ctrl+C, in your Videos folder
+forma scan FOLDER        # add images and devices that are already in a folder
 forma app                # open the window with devices, downloads and settings
 forma --help
 ```
@@ -81,6 +82,8 @@ The command runs as long as the device and prints the engine's messages. Ctrl+C 
 The commands of Google's `emulator` work too: `forma -avd NAME`, `forma @NAME` and `forma -list-avds`. Forma passes every other [option of Google's emulator](https://developer.android.com/studio/run/emulator-commandline) to the engine, for example `-memory 4096`, `-cores 4`, `-gpu host`, `-port 5556` or `-verbose`. It refuses the real webcam.
 
 Screenshots and recordings take `-o FILE` and, if several devices run, the name of the device. `forma record --time-limit 10` finishes by itself. Both commands print the path of the file. The toolbar of the device window has a button for each. Videos are WebM and at most 4 hours long, a limit of Google's engine.
+
+Forma finds devices in its own folder at every start. `forma scan FOLDER`, or Scan under Settings, also adds the engine and images of an Android SDK, and everything from an older Forma folder, for example after a new installation of the system. It links to the files and copies nothing. Devices of Android Studio are skipped, because they lack the layouts.
 
 ## Close, minimize, keep running
 
