@@ -2,9 +2,11 @@
 
 use crate::catalog::{Catalog, Package};
 use crate::download::{self, Job, Jobs, Phase, human};
+use crate::engine::{self, LAYOUTS, Running};
+use crate::screen::{Action, Session};
 use crate::store::{Device, Store};
 use anyhow::Result;
-use eframe::egui::{self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui};
+use eframe::egui::{self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Ui};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +32,7 @@ enum Page {
 struct Disk {
     installed: HashSet<String>,
     devices: Vec<Device>,
+    running: Vec<Running>,
     delete_requests: Vec<String>,
     free: Option<u64>,
 }
@@ -39,6 +42,8 @@ struct Shared {
     catalog: Mutex<Option<Result<Arc<Catalog>, String>>>,
     disk: Mutex<Disk>,
     message: Mutex<Option<String>>,
+    /// Devices whose engine is on its way up.
+    starting: Mutex<HashSet<String>>,
 }
 
 enum Dialog {
@@ -53,6 +58,9 @@ pub struct App {
     shared: Arc<Shared>,
     jobs: Jobs,
     page: Page,
+    runtime: tokio::runtime::Runtime,
+    session: Option<Session>,
+    screen: Option<egui::TextureHandle>,
     show_all: bool,
     dialog: Option<Dialog>,
     logo: egui::TextureHandle,
@@ -72,7 +80,7 @@ pub fn run() -> Result<()> {
             .with_icon(icon),
         ..Default::default()
     };
-    eframe::run_native("forma", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, store)))))
+    eframe::run_native("forma", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, store)?))))
         .map_err(|e| anyhow::anyhow!("The window could not open: {e}"))
 }
 
@@ -128,7 +136,7 @@ fn card<R>(ui: &mut Ui, highlight: bool, content: impl FnOnce(&mut Ui) -> R) -> 
 }
 
 impl App {
-    fn new(ctx: &egui::Context, store: Store) -> Self {
+    fn new(ctx: &egui::Context, store: Store) -> std::io::Result<Self> {
         style(ctx);
         let png = eframe::icon_data::from_png_bytes(include_bytes!(
             "../assets/logo/kit/forma-horizontal-mono-5be7a9-1200.png"
@@ -143,13 +151,16 @@ impl App {
             shared: Arc::default(),
             jobs: Jobs::default(),
             page: Page::Versions,
+            runtime: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?,
+            session: None,
+            screen: None,
             show_all: false,
             dialog: None,
             logo: ctx.load_texture("logo", image, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))),
         };
         app.load_catalog();
         app.watch_disk();
-        app
+        Ok(app)
     }
 
     fn load_catalog(&self) {
@@ -180,6 +191,7 @@ impl App {
                         .filter(|d| store.delete_requested(&d.name))
                         .map(|d| d.name.clone())
                         .collect(),
+                    running: engine::running(&devices),
                     devices,
                     free: fs4::available_space(&store.settings.images_dir).ok(),
                 };
@@ -200,6 +212,129 @@ impl App {
             }
             ctx.request_repaint();
         });
+    }
+
+    fn start(&self, name: &str) {
+        let (name, shared) = (name.to_string(), self.shared.clone());
+        shared.starting.lock().unwrap().insert(name.clone());
+        self.background(move |s| {
+            let result = engine::start(s, &name);
+            if let Ok(r) = &result {
+                let mut disk = shared.disk.lock().unwrap();
+                if !disk.running.contains(r) {
+                    disk.running.push(r.clone());
+                }
+            }
+            shared.starting.lock().unwrap().remove(&name);
+            result.map(drop)
+        });
+    }
+
+    /// The live screen of one device with its controls.
+    fn device(&mut self, ui: &mut Ui) {
+        let Some(session) = &self.session else { return };
+        let (frame, layout, booted, closed) = {
+            let mut v = session.view.lock().unwrap();
+            if let Some(m) = v.message.take() {
+                *self.shared.message.lock().unwrap() = Some(m);
+            }
+            (v.frame.take(), v.layout, v.booted, v.closed)
+        };
+        if closed {
+            self.session = None;
+            self.screen = None;
+            return;
+        }
+        if let Some(image) = frame {
+            match &mut self.screen {
+                Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+                None => self.screen = Some(ui.ctx().load_texture("device", image, egui::TextureOptions::LINEAR)),
+            }
+        }
+        let mut close = false;
+        ui.horizontal(|ui| {
+            close = ui.button("Back to devices").clicked();
+            ui.label(RichText::new(&session.running.name).size(17.0).strong());
+            ui.label(quiet(&session.running.serial));
+            if !booted {
+                ui.spinner();
+                ui.label(quiet("Android is starting"));
+            }
+        });
+        egui::Panel::right("controls").exact_size(150.0).resizable(false).show_separator_line(false).show(ui, |ui| {
+            let wide = |ui: &mut Ui, text: RichText, on: bool| {
+                let b = Button::new(text).fill(if on { MINT } else { LINE });
+                ui.add_sized([ui.available_width(), 32.0], b).clicked()
+            };
+            ui.label(quiet("Layout"));
+            for (i, (name, ..)) in LAYOUTS.iter().enumerate() {
+                let on = i == layout;
+                let text = if on { RichText::new(*name).color(INK).strong() } else { RichText::new(*name) };
+                if wide(ui, text, on) && !on {
+                    session.send(Action::Layout(i));
+                }
+            }
+            if wide(ui, "Rotate".into(), false) {
+                session.send(Action::Rotate);
+            }
+            ui.add_space(8.0);
+            ui.label(quiet("Buttons"));
+            for (name, key) in [
+                ("Back", "GoBack"),
+                ("Home", "GoHome"),
+                ("Recents", "AppSwitch"),
+                ("Volume up", "AudioVolumeUp"),
+                ("Volume down", "AudioVolumeDown"),
+                ("Power", "Power"),
+            ] {
+                if wide(ui, name.into(), false) {
+                    session.send(Action::Key(key));
+                }
+            }
+            ui.add_space(8.0);
+            if wide(ui, "Screenshot".into(), false) {
+                let folder = directories::UserDirs::new()
+                    .and_then(|d| d.picture_dir().map(|p| p.to_path_buf()))
+                    .unwrap_or_else(std::env::temp_dir);
+                let seconds = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+                session.send(Action::Screenshot(folder.join(format!("{}-{seconds}.png", session.running.name))));
+            }
+            if wide(ui, RichText::new("Stop device").color(RED), false) {
+                session.send(Action::Stop);
+                self.shared.message.lock().unwrap().replace("Saving and stopping the device".into());
+            }
+        });
+        egui::CentralPanel::default().frame(Frame::new().inner_margin(Margin::symmetric(0, 8))).show(ui, |ui| {
+            let Some(texture) = &self.screen else {
+                ui.centered_and_justified(|ui| ui.spinner());
+                return;
+            };
+            let (space, size) = (ui.available_size(), texture.resolution_vec2());
+            let size = size * (space.x / size.x).min(space.y / size.y);
+            ui.centered_and_justified(|ui| {
+                let picture = egui::Image::new((texture.id(), size)).corner_radius(10).sense(Sense::click_and_drag());
+                let r = ui.add(picture);
+                let rect = egui::Rect::from_center_size(r.rect.center(), size);
+                touch(session, ui, &r, rect);
+                keyboard(session, ui, &r);
+            });
+        });
+        for file in ui.input(|i| i.raw.dropped_files.clone()) {
+            let path = file.path().to_path_buf();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
+                self.say(format!("Installing {}", path.display()));
+                let (running, shared) = (session.running.clone(), self.shared.clone());
+                self.background(move |_| {
+                    engine::adb(&running, &["install", "-r", &path.to_string_lossy()])?;
+                    *shared.message.lock().unwrap() = Some("The app is installed".into());
+                    Ok(())
+                });
+            }
+        }
+        if close {
+            self.session = None;
+            self.screen = None;
+        }
     }
 
     fn say(&self, text: impl Into<String>) {
@@ -333,6 +468,7 @@ impl App {
 
     fn devices(&mut self, ui: &mut Ui) {
         ui.heading("Devices");
+        ui.label(quiet("Running devices keep running when this window closes."));
         let disk = self.shared.disk.lock().unwrap().clone();
         if disk.devices.is_empty() {
             ui.label(quiet("No device yet. Download an Android version, then create a device from it."));
@@ -349,8 +485,22 @@ impl App {
                         ui.label(quiet(d.dir.display().to_string()).small());
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Delete").clicked() {
-                            self.dialog = Some(Dialog::Delete { name: d.name.clone() });
+                        if let Some(r) = disk.running.iter().find(|r| r.name == d.name) {
+                            if ui.add(primary("Open")).clicked() {
+                                self.screen = None;
+                                self.session = Some(Session::open(self.runtime.handle(), self.ctx.clone(), r.clone()));
+                            }
+                            ui.label(RichText::new(format!("Running · {}", r.serial)).color(MINT));
+                        } else if self.shared.starting.lock().unwrap().contains(&d.name) {
+                            ui.label(quiet("Starting"));
+                            ui.spinner();
+                        } else {
+                            if ui.add(primary("Start")).clicked() {
+                                self.start(&d.name);
+                            }
+                            if ui.button("Delete").clicked() {
+                                self.dialog = Some(Dialog::Delete { name: d.name.clone() });
+                            }
                         }
                     });
                 });
@@ -408,7 +558,8 @@ impl App {
         }
         let Some(mut dialog) = self.dialog.take() else { return };
         let mut open = true;
-        let response = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
+        let modal = Frame::window(&ctx.global_style()).inner_margin(24).corner_radius(14);
+        let response = egui::Modal::new(egui::Id::unique("dialog")).frame(modal).show(ctx, |ui| {
             ui.set_width(520.0);
             match &mut dialog {
                 Dialog::Licence { image, id, text } => {
@@ -476,6 +627,51 @@ impl App {
     }
 }
 
+fn touch(session: &Session, ui: &Ui, r: &egui::Response, rect: egui::Rect) {
+    let place = |p: egui::Pos2| egui::pos2((p.x - rect.left()) / rect.width(), (p.y - rect.top()) / rect.height());
+    if r.is_pointer_button_down_on() {
+        r.request_focus();
+        let (moved, pressed) = ui.input(|i| (i.pointer.delta() != egui::Vec2::ZERO, i.pointer.any_pressed()));
+        if let Some(p) = r.interact_pointer_pos().filter(|_| moved || pressed) {
+            session.send(Action::Touch { at: place(p), down: true });
+        }
+    } else if ui.input(|i| i.pointer.any_released()) && (r.clicked() || r.drag_stopped()) {
+        if let Some(p) = r.interact_pointer_pos() {
+            session.send(Action::Touch { at: place(p), down: false });
+        }
+    }
+}
+
+fn keyboard(session: &Session, ui: &Ui, r: &egui::Response) {
+    if !r.has_focus() {
+        return;
+    }
+    // Tab, arrows and Escape belong to the device while it has the focus.
+    let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+    ui.memory_mut(|m| m.set_focus_lock_filter(r.id, filter));
+    for event in ui.input(|i| i.events.clone()) {
+        match event {
+            egui::Event::Text(t) | egui::Event::Paste(t) => session.send(Action::Text(t)),
+            egui::Event::Key { key, pressed: true, .. } => {
+                let name = match key {
+                    egui::Key::Enter => "Enter",
+                    egui::Key::Backspace => "Backspace",
+                    egui::Key::Delete => "Delete",
+                    egui::Key::Tab => "Tab",
+                    egui::Key::Escape => "GoBack",
+                    egui::Key::ArrowLeft => "ArrowLeft",
+                    egui::Key::ArrowRight => "ArrowRight",
+                    egui::Key::ArrowUp => "ArrowUp",
+                    egui::Key::ArrowDown => "ArrowDown",
+                    _ => continue,
+                };
+                session.send(Action::Key(name));
+            }
+            _ => {}
+        }
+    }
+}
+
 fn progress(ui: &mut Ui, job: &Job) {
     let p = job.control.snapshot();
     if let Some(Err(e)) = &*job.result.lock().unwrap() {
@@ -528,6 +724,9 @@ impl eframe::App for App {
             });
         }
         egui::CentralPanel::default().frame(Frame::new().fill(PAGE).inner_margin(24)).show(ui, |ui| {
+            if self.session.is_some() && self.page == Page::Devices {
+                return self.device(ui);
+            }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page {
                 Page::Versions => self.versions(ui),
                 Page::Devices => self.devices(ui),

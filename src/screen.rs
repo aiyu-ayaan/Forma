@@ -1,0 +1,184 @@
+//! Live connection between the window and one running device.
+
+use crate::engine::{Control, LAYOUTS, Running};
+use anyhow::Result;
+use eframe::egui::{ColorImage, Context, Pos2};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+/// Longest side of the frames that the engine sends.
+const SIDE: u32 = 1200;
+
+pub enum Action {
+    Touch { at: Pos2, down: bool },
+    Key(&'static str),
+    Text(String),
+    Layout(usize),
+    Rotate,
+    Screenshot(PathBuf),
+    Stop,
+}
+
+#[derive(Default)]
+pub struct View {
+    /// Newest frame that the window has not taken yet.
+    pub frame: Option<ColorImage>,
+    /// Quarter turns of the picture against the upright screen.
+    turned: i32,
+    pub layout: usize,
+    pub booted: bool,
+    pub message: Option<String>,
+    pub closed: bool,
+}
+
+pub struct Session {
+    pub running: Running,
+    pub view: Arc<Mutex<View>>,
+    actions: UnboundedSender<Action>,
+}
+
+impl Session {
+    pub fn open(runtime: &tokio::runtime::Handle, ctx: Context, running: Running) -> Self {
+        let view = Arc::new(Mutex::new(View::default()));
+        let (actions, received) = unbounded_channel();
+        // The picture and the input use separate connections, so neither waits for the other.
+        runtime.spawn(picture(running.clone(), view.clone(), ctx.clone()));
+        runtime.spawn(input(running.clone(), view.clone(), ctx, received));
+        Self { running, view, actions }
+    }
+
+    pub fn send(&self, action: Action) {
+        let _ = self.actions.send(action);
+    }
+}
+
+async fn picture(running: Running, view: Arc<Mutex<View>>, ctx: Context) {
+    let run = async {
+        let mut control = Control::connect(&running).await?;
+        view.lock().unwrap().layout = control.layout().await.unwrap_or(0);
+        let mut frames = control.screen(SIDE).await?;
+        while let Some(image) = frames.message().await? {
+            let Some(format) = image.format else { continue };
+            let size = [format.width as usize, format.height as usize];
+            if size[0] * size[1] == 0 || image.image.len() != size[0] * size[1] * 3 {
+                continue;
+            }
+            let frame = ColorImage::from_rgb(size, &image.image);
+            {
+                let mut v = view.lock().unwrap();
+                v.frame = Some(frame);
+                v.turned = format.rotation.map_or(0, |r| r.rotation);
+            }
+            ctx.request_repaint();
+            if Arc::strong_count(&view) <= 2 {
+                break;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let result = run.await;
+    let mut v = view.lock().unwrap();
+    v.closed = true;
+    if let Err(e) = result {
+        v.message = Some(format!("The connection to the device ended: {e:#}"));
+    }
+    ctx.request_repaint();
+}
+
+async fn input(running: Running, view: Arc<Mutex<View>>, ctx: Context, mut actions: UnboundedReceiver<Action>) {
+    let mut control = match Control::connect(&running).await {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let mut quarter = 0;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut waiting = None;
+    loop {
+        let action = match waiting.take() {
+            Some(a) => a,
+            None => tokio::select! {
+                a = actions.recv() => match a { Some(a) => a, None => return },
+                _ = tick.tick(), if !view.lock().unwrap().booted => {
+                    if control.booted().await.unwrap_or(false) {
+                        view.lock().unwrap().booted = true;
+                        ctx.request_repaint();
+                    }
+                    continue;
+                }
+            },
+        };
+        let mut action = action;
+        // A finger that moves faster than the engine answers: only the newest place counts.
+        while let Action::Touch { down: true, .. } = action {
+            match actions.try_recv() {
+                Ok(next @ Action::Touch { down: true, .. }) => action = next,
+                Ok(other) => {
+                    waiting = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if let Err(e) = act(&mut control, action, &view, &mut quarter).await {
+            view.lock().unwrap().message = Some(format!("{e:#}"));
+            ctx.request_repaint();
+        }
+    }
+}
+
+async fn act(control: &mut Control, action: Action, view: &Mutex<View>, quarter: &mut i32) -> Result<()> {
+    match action {
+        Action::Touch { at, down } => {
+            let (x, y) = {
+                let v = view.lock().unwrap();
+                device_point(at, v.turned, v.layout)
+            };
+            control.touch(x, y, down).await
+        }
+        Action::Key(k) => control.key(k).await,
+        Action::Text(t) => control.text(&t).await,
+        Action::Layout(l) => {
+            control.set_layout(l).await?;
+            view.lock().unwrap().layout = l;
+            Ok(())
+        }
+        Action::Rotate => {
+            *quarter = (*quarter + 1) % 4;
+            control.rotate(*quarter).await
+        }
+        Action::Screenshot(path) => {
+            let png = control.screenshot().await?;
+            tokio::fs::write(&path, png).await?;
+            view.lock().unwrap().message = Some(format!("Saved {}", path.display()));
+            Ok(())
+        }
+        Action::Stop => control.shut_down().await,
+    }
+}
+
+/// From a place in the picture (0 to 1) to pixels of the upright screen.
+fn device_point(at: Pos2, turned: i32, layout: usize) -> (i32, i32) {
+    let (_, w, h) = LAYOUTS[layout.min(LAYOUTS.len() - 1)];
+    let (u, v) = match turned {
+        1 => (1.0 - at.y, at.x),
+        2 => (1.0 - at.x, 1.0 - at.y),
+        3 => (at.y, 1.0 - at.x),
+        _ => (at.x, at.y),
+    };
+    let pixel = |part: f32, size: i32| ((part * size as f32) as i32).clamp(0, size - 1);
+    (pixel(u, w), pixel(v, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touches_stay_on_the_screen_and_follow_the_layout() {
+        assert_eq!(device_point(Pos2::new(0.5, 0.5), 0, 0), (540, 1200));
+        assert_eq!(device_point(Pos2::new(1.0, 1.0), 0, 3), (1919, 1079));
+        assert_eq!(device_point(Pos2::new(-1.0, 2.0), 0, 0), (0, 2399));
+    }
+}

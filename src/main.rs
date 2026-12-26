@@ -3,6 +3,7 @@ mod catalog;
 mod download;
 mod engine;
 mod mcp;
+mod screen;
 mod store;
 
 fn main() -> anyhow::Result<()> {
