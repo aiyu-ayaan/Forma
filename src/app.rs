@@ -5,6 +5,7 @@ use crate::download::{self, Job, Jobs, Phase, human};
 use crate::engine::{self, Running};
 use crate::store::{Device, Store};
 use crate::window;
+use crate::{APP, TITLE};
 use anyhow::Result;
 use eframe::egui::{self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui};
 use std::collections::HashSet;
@@ -70,14 +71,14 @@ pub fn run() -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/kit/icon-192.png"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Forma")
-            .with_app_id("forma")
+            .with_title(TITLE)
+            .with_app_id(APP)
             .with_inner_size([820.0, 560.0])
             .with_min_inner_size([560.0, 380.0])
             .with_icon(icon),
         ..Default::default()
     };
-    eframe::run_native("forma", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, store)?))))
+    eframe::run_native(APP, options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, store)?))))
         .map_err(|e| anyhow::anyhow!("The window could not open: {e}"))
 }
 
@@ -258,6 +259,9 @@ impl App {
         ui.add_space(6.0);
         let size = self.logo.resolution_vec2();
         ui.image((self.logo.id(), size * (112.0 / size.x)));
+        if cfg!(feature = "dev") {
+            ui.label(RichText::new("Dev").color(MINT).small());
+        }
         ui.add_space(12.0);
         for (page, name) in
             [(Page::Versions, "Android versions"), (Page::Devices, "Devices"), (Page::Settings, "Settings")]

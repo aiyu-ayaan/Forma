@@ -18,12 +18,33 @@ Status: early development. The first version runs on Linux with an x86-64 proces
 - Installs an APK that you drop on the device window
 - Lets an AI client do the same over MCP; deleting a device always needs your click in Forma
 
+## Install on Ubuntu or Debian
+
+Build the package (needs Docker) and install it. `apt` installs every library that Forma and Google's engine need, and `adb`.
+
+```sh
+packaging/build-deb.sh prod
+sudo apt install ./target/packages/forma_*_amd64.deb
+```
+
+The package runs on Ubuntu 24.04 and later. The processor needs KVM: `forma -accel-check` tells whether it is ready. If access is missing, run `sudo usermod -aG kvm $USER` and log in again.
+
+There are two flavours. They install side by side and use the same settings, images, devices and saved states. A device runs in one of them at a time.
+
+| Flavour | Package | Command |
+| --- | --- | --- |
+| prod | `forma` | `forma` |
+| dev | `forma-dev` | `forma-dev` |
+
+`packaging/build-deb.sh` without a name builds both.
+
 ## Build and run
 
 You need a current stable Rust and, for layouts, APK files and logs, `adb` on the `PATH`.
 
 ```sh
-cargo run --release
+cargo run --release                  # prod flavour
+cargo run --features dev             # dev flavour
 ```
 
 The first start opens the device list. Choose the folders for images and devices under Settings before the first download. An image with Google Play needs several gigabytes.

@@ -8,6 +8,10 @@ mod screen;
 mod store;
 mod window;
 
+/// Name of the command and the menu entry of this flavour. Settings and devices are shared.
+pub const APP: &str = if cfg!(feature = "dev") { "forma-dev" } else { "forma" };
+pub const TITLE: &str = if cfg!(feature = "dev") { "Forma Dev" } else { "Forma" };
+
 fn main() -> anyhow::Result<()> {
     cli::run()
 }

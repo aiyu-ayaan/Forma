@@ -6,6 +6,10 @@ license = "Apache-2.0"
 description = "Run Android system images in their own window"
 repository = "https://github.com/aiyu-ayaan/Forma"
 
+[features]
+# The dev flavour: `forma-dev`, next to the prod flavour and with the same settings and devices.
+dev = []
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

@@ -2,7 +2,7 @@
 
 use crate::engine::{self, Running};
 use crate::store::Store;
-use crate::{app, mcp, window};
+use crate::{APP, TITLE, app, mcp, window};
 use anyhow::{Context, Result, bail};
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -131,10 +131,10 @@ pub fn run() -> Result<()> {
         }
         Command::Manager => manager(),
         Command::Mcp => mcp::run(),
-        Command::Help => print(HELP),
+        Command::Help => print(&HELP.replace("forma", APP)),
         Command::Version => {
             let engine = Store::open()?.installed_revision("emulator").unwrap_or("not installed".into());
-            print(&format!("Forma {}\nAndroid Emulator engine {engine}\n", env!("CARGO_PKG_VERSION")))
+            print(&format!("{TITLE} {}\nAndroid Emulator engine {engine}\n", env!("CARGO_PKG_VERSION")))
         }
         Command::List => print(&Store::open()?.devices().iter().map(|d| format!("{}\n", d.name)).collect::<String>()),
         Command::Stop(name) => {
@@ -177,7 +177,10 @@ fn start(mut s: Start) -> Result<()> {
         s.name = std::env::var("FORMA_DEVICE").unwrap_or_default();
     }
     if s.name.is_empty() {
-        s.name = store.default_device().context("There is no device yet. Create one with `forma app`")?.name;
+        s.name = store
+            .default_device()
+            .with_context(|| format!("There is no device yet. Create one with `{APP} app`"))?
+            .name;
     }
     store.device(&s.name)?;
     if engine::find(&store, &s.name).is_ok() {
@@ -213,10 +216,14 @@ fn install() -> Result<()> {
         return Ok(());
     }
     let exe = std::env::current_exe()?;
+    // A package brings its own menu entry and command.
+    if exe.starts_with("/usr") {
+        return Ok(());
+    }
     let base = directories::BaseDirs::new().context("No home folder found")?;
     menu_entry(base.data_dir(), &exe)?;
     let paths = std::env::var_os("PATH").unwrap_or_default();
-    let installed = std::env::split_paths(&paths).any(|d| d.join("forma").is_file());
+    let installed = std::env::split_paths(&paths).any(|d| d.join(APP).is_file());
     match base.executable_dir().filter(|_| !installed) {
         Some(dir) => link(dir, &exe),
         None => Ok(()),
@@ -226,12 +233,12 @@ fn install() -> Result<()> {
 /// Writes the entry only while there is none or its program is gone.
 #[cfg(unix)]
 fn menu_entry(data: &Path, exe: &Path) -> Result<()> {
-    let file = data.join("applications/forma.desktop");
+    let file = data.join(format!("applications/{APP}.desktop"));
     let old = crate::store::read_ini(&file);
     if file.exists() && old.get("TryExec").is_none_or(|p| Path::new(p).is_file()) {
         return Ok(());
     }
-    let icon = data.join("icons/hicolor/512x512/apps/forma.png");
+    let icon = data.join(format!("icons/hicolor/512x512/apps/{APP}.png"));
     for f in [&file, &icon] {
         std::fs::create_dir_all(f.parent().expect("both have a folder"))?;
     }
@@ -240,8 +247,8 @@ fn menu_entry(data: &Path, exe: &Path) -> Result<()> {
     std::fs::write(
         file,
         format!(
-            "[Desktop Entry]\nType=Application\nName=Forma\nComment=Run Android devices in their own window\n\
-             TryExec={exe}\nExec=\"{exe}\" app\nIcon=forma\nStartupWMClass=forma\nCategories=Development;Emulator;\n"
+            "[Desktop Entry]\nType=Application\nName={TITLE}\nComment=Run Android devices in their own window\n\
+             TryExec={exe}\nExec=\"{exe}\" app\nIcon={APP}\nStartupWMClass={APP}\nCategories=Development;Emulator;\n"
         ),
     )?;
     Ok(())
@@ -255,7 +262,7 @@ fn install() -> Result<()> {
 /// Links `forma` in `dir` to the program. Replaces only a link that leads nowhere, never a file.
 #[cfg(unix)]
 fn link(dir: &Path, exe: &Path) -> Result<()> {
-    let link = dir.join("forma");
+    let link = dir.join(APP);
     if link.exists() {
         return Ok(());
     }
@@ -411,15 +418,15 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(&exe, "new").unwrap();
         link(&dir, &exe).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("forma")).unwrap(), "new");
-        std::fs::remove_file(dir.join("forma")).unwrap();
-        std::os::unix::fs::symlink(root.join("moved"), dir.join("forma")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(APP)).unwrap(), "new");
+        std::fs::remove_file(dir.join(APP)).unwrap();
+        std::os::unix::fs::symlink(root.join("moved"), dir.join(APP)).unwrap();
         link(&dir, &exe).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("forma")).unwrap(), "new", "a dead link is replaced");
-        std::fs::remove_file(dir.join("forma")).unwrap();
-        std::fs::write(dir.join("forma"), "foreign").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(APP)).unwrap(), "new", "a dead link is replaced");
+        std::fs::remove_file(dir.join(APP)).unwrap();
+        std::fs::write(dir.join(APP), "foreign").unwrap();
         link(&dir, &exe).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("forma")).unwrap(), "foreign");
+        assert_eq!(std::fs::read_to_string(dir.join(APP)).unwrap(), "foreign");
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -38,6 +38,7 @@ impl Default for Settings {
     }
 }
 
+/// The dev flavour uses the same folders, so both have the same images, devices and saved states.
 fn dirs() -> Option<directories::ProjectDirs> {
     directories::ProjectDirs::from("", "", "forma")
 }

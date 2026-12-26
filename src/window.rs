@@ -57,8 +57,8 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
     let shown = picture_size(vec2(LAYOUTS[0].width as f32, LAYOUTS[0].height as f32), LONG, None);
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("{name} - Forma"))
-            .with_app_id("forma")
+            .with_title(format!("{name} - {}", crate::TITLE))
+            .with_app_id(crate::APP)
             .with_decorations(false)
             .with_transparent(true)
             .with_inner_size(window_size(shown))
@@ -71,7 +71,7 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
     let stopped = Arc::<Mutex<Option<Running>>>::default();
     let gone = stopped.clone();
     eframe::run_native(
-        "forma-device",
+        crate::APP,
         native,
         Box::new(move |cc| {
             style(&cc.egui_ctx);
