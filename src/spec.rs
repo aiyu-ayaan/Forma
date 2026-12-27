@@ -521,7 +521,7 @@ fn remove(r: &Running, key: &str) -> Result<()> {
 /// Installs the image of the file, and the engine if it is missing. Needs the network.
 pub fn download(store: &mut Store, image: &str, accept: bool, tell: &dyn Fn(&str)) -> Result<()> {
     use crate::{catalog::Catalog, download::Jobs};
-    if store.installed_revision(image).is_some() {
+    if image != crate::android::ID && store.installed_revision(image).is_some() {
         return Ok(());
     }
     let catalog = Catalog::fetch()?;
@@ -534,9 +534,8 @@ pub fn download(store: &mut Store, image: &str, accept: bool, tell: &dyn Fn(&str
         if !accept {
             bail!(
                 "Google's licence {} is not accepted yet. Read it at https://developer.android.com/studio/terms and \
-                 accept it in the Forma window, or run `{} up --accept-licence`",
-                package.licence,
-                crate::APP
+                 accept it in the Forma window, or add --accept-licence",
+                package.licence
             );
         }
         store.accept(&package.licence, text)?;

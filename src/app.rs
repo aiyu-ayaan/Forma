@@ -1,5 +1,6 @@
 //! The Forma window. Disk and network work runs on other threads, so the window always answers.
 
+use crate::android::{self, Skills};
 use crate::catalog::{Catalog, Package};
 use crate::download::{self, Job, Jobs, Phase, human};
 use crate::engine::{self, Running};
@@ -35,6 +36,8 @@ enum Page {
 #[derive(Clone, Default)]
 struct Disk {
     installed: HashSet<String>,
+    /// Version of Google's Android CLI.
+    cli: Option<String>,
     devices: Vec<Device>,
     running: Vec<Running>,
     delete_requests: Vec<String>,
@@ -295,6 +298,7 @@ impl App {
                 ids.retain(|id| store.installed_revision(id).is_some());
                 let disk = Disk {
                     installed: ids.into_iter().collect(),
+                    cli: android::version(&store),
                     delete_requests: devices
                         .iter()
                         .filter(|d| store.delete_requested(&d.name))
@@ -486,6 +490,11 @@ impl App {
         if let Some(p) = &best {
             self.image_card(ui, &catalog, p, true);
         }
+        if let Some(p) = &catalog.cli {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Optional, for AI agents").strong());
+            self.cli_card(ui, &catalog, p);
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Other versions").strong());
@@ -498,6 +507,59 @@ impl App {
                 self.image_card(ui, &catalog, p, false);
             }
         }
+    }
+
+    fn cli_card(&mut self, ui: &mut Ui, catalog: &Catalog, p: &Package) {
+        let version = self.shared.disk.lock().unwrap().cli.clone();
+        let job = self.jobs.get(&p.id);
+        let running = job.as_ref().is_some_and(|j| j.result.lock().unwrap().is_none());
+        card(ui, false, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(p.title()).size(14.5).strong());
+                    ui.label(quiet(match &version {
+                        Some(v) => format!("Version {v}"),
+                        None => "Android docs, Compose previews, profiler, APK analysis, Crashlytics".into(),
+                    }));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if running {
+                        return;
+                    }
+                    let label = match (&version, &job) {
+                        (Some(_), _) => "Update".into(),
+                        (None, Some(_)) => "Resume".into(),
+                        (None, None) => format!("Download {}", human(p.size)),
+                    };
+                    if ui.button(label).clicked() {
+                        self.download(catalog, &p.id);
+                    }
+                });
+            });
+            if version.is_some() && !running {
+                ui.horizontal(|ui| {
+                    let hint = "Google's instructions for AI agents. They go into the folders of the agents you use, \
+                                like .claude in your home folder";
+                    ui.label(quiet("Skills").small()).on_hover_text(hint);
+                    for (name, what) in
+                        [("Add the basic one", Skills::Basic), ("Add all", Skills::All), ("Update", Skills::Update)]
+                    {
+                        if ui.small_button(name).on_hover_text(hint).clicked() {
+                            let shared = self.shared.clone();
+                            self.background(move |store| {
+                                let done = android::skills(store, what)?;
+                                *shared.message.lock().unwrap() = Some(done.into());
+                                Ok(())
+                            });
+                        }
+                    }
+                });
+            }
+            // A finished job has nothing left to say.
+            if let Some(job) = job.filter(|j| !matches!(&*j.result.lock().unwrap(), Some(Ok(())))) {
+                progress(ui, &job);
+            }
+        });
     }
 
     fn image_card(&mut self, ui: &mut Ui, catalog: &Catalog, p: &Package, best: bool) {
@@ -1107,6 +1169,7 @@ fn progress(ui: &mut Ui, job: &Job) {
         }
         Phase::Checking => (1.0, "Checking the checksum".into()),
         Phase::Unpacking => (1.0, "Unpacking".into()),
+        Phase::Finishing => (1.0, "Google's launcher gets it from Google".into()),
     };
     ui.add_space(6.0);
     ui.add(

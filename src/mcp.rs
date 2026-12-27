@@ -66,6 +66,9 @@ needed. Use screenshot only to judge how something looks. After a failure read_c
 Repeat a test from the same point: snapshot with action save, and later action load. set_network and set_location \
 change what the app meets.
 
+android_cli runs Google's own Android CLI, if the user installed it: official docs, Compose previews, profiler, APK \
+analysis, Crashlytics, building a project. Use the tools of Forma for devices, screens and input.
+
 Deleting a device always needs a click by the user in Forma. Stop only the devices that you started.";
 
 fn start(p: &StartDevice) -> Result<Running> {
@@ -127,6 +130,9 @@ struct Server {
 /// How long list_devices waits for one device.
 const ANSWER: Duration = Duration::from_secs(3);
 
+/// Longest answer of the Android CLI. The end counts, because errors of a build are there.
+const MOST_TEXT: usize = 40_000;
+
 type Used = Arc<Mutex<HashMap<String, Instant>>>;
 
 /// Puts the devices of this server to sleep when nobody uses them. A device window looks after its own device.
@@ -172,6 +178,17 @@ struct ImageId {
 struct Name {
     /// Device name from list_devices.
     device: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct AndroidCli {
+    /// The command and its arguments, one entry each, like ["docs", "search", "app widgets"]. ["--help"] lists the
+    /// commands, and [COMMAND, "--help"] explains one.
+    args: Vec<String>,
+    /// Full path of the folder to run in, for example the Android project. Needed for describe, build, run, preview.
+    folder: Option<String>,
+    /// A device that the command uses. Forma wakes it first. Also pass its adb_serial in args, as --device=SERIAL.
+    device: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -514,6 +531,7 @@ impl Server {
                         Phase::Downloading => "downloading",
                         Phase::Checking => "checking the checksum",
                         Phase::Unpacking => "unpacking",
+                        Phase::Finishing => "setting up",
                     }
                     .into(),
                 };
@@ -672,6 +690,40 @@ impl Server {
     async fn pause_copy(&self, Parameters(p): Parameters<Pause>) -> Result<String, String> {
         let work = move |r: &Running| if p.paused { engine::pause(r) } else { Ok(()) };
         text(self.with(&p.device, work).await.map(|()| json!({"device": p.device, "paused": p.paused})))
+    }
+
+    /// Run Google's Android CLI: search the official Android docs (docs), render Compose previews without a device
+    /// (preview), record traces and heap dumps (profiler), look into an APK (analyze), read crashes from Crashlytics
+    /// (signals), create, describe, build and run a project, and list Google's skills (skills). If it is not installed,
+    /// ask the user, then call download_image with cmdline-tools;latest. Ends after 10 minutes at most.
+    #[tool(annotations(open_world_hint = true, destructive_hint = true))]
+    async fn android_cli(&self, Parameters(p): Parameters<AndroidCli>) -> Result<String, String> {
+        text(
+            async {
+                if let Some(device) = &p.device {
+                    self.with(device, |_| Ok(())).await?;
+                }
+                let mut command = crate::android::command(&Store::open()?, &p.args, true)?;
+                if let Some(folder) = &p.folder {
+                    if !Path::new(folder).is_absolute() {
+                        bail!("folder must be a full path");
+                    }
+                    command.current_dir(folder);
+                }
+                let mut command = tokio::process::Command::from(command);
+                let out = command.stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+                let out = tokio::time::timeout(Duration::from_secs(600), out).await;
+                let out = out.context("The command did not end within 10 minutes")??;
+                let end = |bytes: &[u8]| {
+                    let text = String::from_utf8_lossy(bytes);
+                    let long = text.chars().count().saturating_sub(MOST_TEXT);
+                    let cut = if long > 0 { format!("[{long} characters left out]\n") } else { String::new() };
+                    cut + &text.chars().skip(long).collect::<String>()
+                };
+                Ok(json!({"exit_code": out.status.code(), "output": end(&out.stdout), "errors": end(&out.stderr)}))
+            }
+            .await,
+        )
     }
 
     /// Switch a running device to phone, foldable, tablet or desktop.

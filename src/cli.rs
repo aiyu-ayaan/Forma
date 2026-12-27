@@ -3,7 +3,7 @@
 use crate::engine::{self, Control, Running};
 use crate::spec::{self, Spec};
 use crate::store::{Store, capture_file};
-use crate::{APP, TITLE, app, mcp, window};
+use crate::{APP, TITLE, android, app, mcp, window};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
@@ -45,6 +45,10 @@ Options for the start:
   --from SNAPSHOT         with --copy: begin at this snapshot. Copies that run together need the same one
   --wipe-data             delete all apps and files of the device first; asks before
 
+Google's Android CLI, an optional download for AI agents:
+  forma android-setup     download it, or update it; --accept-licence as for `up`
+  forma android ARGS      run it, for example `forma android docs search widgets` or `forma android --help`
+
 Options for up:
   --headless              no window, for scripts, CI and AI agents
   --copies N              start N throwaway copies of the finished device instead of the device
@@ -82,6 +86,10 @@ enum Command {
     Reset(Option<String>),
     Pause(Option<String>),
     Resume(Option<String>),
+    AndroidSetup {
+        accept: bool,
+    },
+    Android(Vec<String>),
     Init,
     Plan(PathBuf),
     Up(Up),
@@ -156,7 +164,12 @@ struct Start {
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     // The emulator uses one dash, most other programs use two.
     let one_dash = |a: String| if a.starts_with("--") { a[1..].to_string() } else { a };
-    let mut args = args.into_iter().map(one_dash).peekable();
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|a| a == "android") {
+        // Google's program reads its own options.
+        return Ok(Command::Android(args.skip(1).collect()));
+    }
+    let mut args = args.map(one_dash).peekable();
     let mut start = Start::default();
     let asked = args.peek().is_some_and(|a| a == "start");
     match args.peek().map(String::as_str) {
@@ -170,6 +183,14 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         Some("reset") => return Ok(Command::Reset(args.nth(1))),
         Some("pause") => return Ok(Command::Pause(args.nth(1))),
         Some("resume") => return Ok(Command::Resume(args.nth(1))),
+        Some("android-setup") => {
+            let accept = match args.nth(1).as_deref() {
+                None => false,
+                Some("-accept-licence" | "-accept-license") => true,
+                Some(other) => bail!("android-setup does not know {other}"),
+            };
+            return Ok(Command::AndroidSetup { accept });
+        }
         Some("init") => return Ok(Command::Init),
         Some("plan") => return Ok(Command::Plan(parse_up(args.skip(1))?.file)),
         Some("down") => return Ok(Command::Down(parse_up(args.skip(1))?.file)),
@@ -282,6 +303,16 @@ pub fn run() -> Result<()> {
         Command::Reset(name) => engine::reset(&the_running(name)?),
         Command::Pause(name) => engine::pause(&the_running(name)?),
         Command::Resume(name) => engine::wake(&the_running(name)?),
+        Command::AndroidSetup { accept } => {
+            let mut store = Store::open()?;
+            spec::download(&mut store, android::ID, accept, &|line| eprintln!("{line}"))?;
+            println!("Google's Android CLI {}", android::version(&store).unwrap_or_default());
+            Ok(())
+        }
+        Command::Android(args) => {
+            let status = android::command(&Store::open()?, &args, false)?.status()?;
+            std::process::exit(status.code().unwrap_or(1))
+        }
         Command::Init => {
             // Never over a file that is there.
             let mut file =
@@ -622,6 +653,9 @@ mod tests {
         assert_eq!(read("reset one~5556").unwrap(), Command::Reset(Some("one~5556".into())));
         let up = Up { file: "a.toml".into(), headless: true, copies: Some(2), accept: false };
         assert_eq!(read("up a.toml --copies 2 --headless").unwrap(), Command::Up(up));
+        assert_eq!(read("android-setup --accept-licence").unwrap(), Command::AndroidSetup { accept: true });
+        let docs = ["docs", "search", "--help"].map(String::from).into();
+        assert_eq!(read("android docs search --help").unwrap(), Command::Android(docs));
         assert_eq!(read("plan").unwrap(), Command::Plan(spec::FILE.into()));
         let capture = Capture { name: Some("one".into()), file: Some("a.webm".into()), seconds: Some(5) };
         assert_eq!(read("record one -o a.webm --time-limit 5").unwrap(), Command::Record(capture));

@@ -31,6 +31,9 @@ impl Package {
         if self.id == "platform-tools" {
             return "Android platform tools".into();
         }
+        if self.id == crate::android::ID {
+            return "Google's Android CLI".into();
+        }
         match android_version(&self.api) {
             Some(v) => format!("Android {v}"),
             None => format!("Android {}", self.api),
@@ -56,6 +59,8 @@ pub struct Catalog {
     pub engine: Option<Package>,
     /// Google's package with adb.
     pub tools: Option<Package>,
+    /// Google's package with the Android CLI.
+    pub cli: Option<Package>,
     pub images: Vec<Package>,
     pub licences: HashMap<String, String>,
 }
@@ -66,6 +71,7 @@ impl Catalog {
         let abi = if cfg!(target_arch = "aarch64") { "arm64-v8a" } else { "x86_64" };
         let mut engines = parse(&get(&format!("{BASE}repository2-3.xml"))?, BASE, &mut catalog.licences)?;
         catalog.tools = engines.iter().find(|p| p.id == "platform-tools").cloned();
+        catalog.cli = engines.iter().find(|p| p.id == crate::android::ID).cloned();
         engines.retain(|p| p.id == "emulator");
         catalog.engine = engines.into_iter().max_by(|a, b| a.revision.cmp(&b.revision));
         for list in IMAGE_LISTS {
@@ -89,7 +95,7 @@ impl Catalog {
     }
 
     pub fn find(&self, id: &str) -> Option<&Package> {
-        self.engine.iter().chain(&self.images).find(|p| p.id == id)
+        self.engine.iter().chain(&self.cli).chain(&self.images).find(|p| p.id == id)
     }
 }
 

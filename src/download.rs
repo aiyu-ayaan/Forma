@@ -18,6 +18,8 @@ pub enum Phase {
     Downloading,
     Checking,
     Unpacking,
+    /// A program of Google sets itself up.
+    Finishing,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -82,11 +84,17 @@ impl Jobs {
         let job = Arc::new(Job::default());
         jobs.insert(id.into(), job.clone());
         let store = store.clone();
+        let cli = id == crate::android::ID;
         std::thread::spawn(move || {
             let run = || {
                 for p in &needed {
                     *job.current.lock().unwrap() = p.title();
                     install(&store, p, &job.control)?;
+                }
+                if cli {
+                    *job.current.lock().unwrap() = "Google's Android CLI, main program".into();
+                    job.control.update(|p| p.phase = Phase::Finishing);
+                    crate::android::finish(&store)?;
                 }
                 anyhow::Ok(())
             };
@@ -100,6 +108,11 @@ impl Jobs {
 /// The packages that must be installed before `id` can run, in order.
 pub fn needed(store: &Store, catalog: &Catalog, id: &str) -> Result<Vec<Package>> {
     let image = catalog.find(id).with_context(|| format!("Google's list has no {id}"))?;
+    if id == crate::android::ID {
+        // With the newest package only the main program can be older; `android::finish` updates it.
+        let have = store.installed_revision(id).map(|r| crate::catalog::numbers(&r));
+        return Ok(have.is_none_or(|h| h < image.revision).then(|| image.clone()).into_iter().collect());
+    }
     let engine = catalog.engine.as_ref().context("Google's list has no engine")?;
     if image.min_engine > engine.revision {
         bail!("{} needs a newer engine than Google's list offers", image.title());

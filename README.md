@@ -363,6 +363,26 @@ An agent can also declare the whole device, see [Devices as code](#devices-as-co
 
 The other tools list and download images, create, list and stop devices, change the layout, install an APK, take a screenshot, tap, swipe, type and read logs.
 
+## Google's Android CLI for AI agents
+
+Optional. On the page **Android versions** under **Optional, for AI agents**, or with `forma android-setup`, Forma downloads [Google's Android CLI](https://developer.android.com/tools/agents/android-cli). It adds what Forma does not have: the official Android docs, Compose previews without a device, a profiler, APK analysis, Crashlytics data, and creating and building projects.
+
+```sh
+forma android-setup                         # download it, later: update it
+forma android docs search "app widgets"
+forma android layout --device=emulator-5554
+forma android --help
+```
+
+AI agents use it through the MCP tool `android_cli`. Signing in to Google (`forma android auth login`) and adding skills stay with you.
+
+- **Licence:** the CLI belongs to the Android SDK, and its [terms](https://developer.android.com/studio/terms) do not allow others to pass it on. Forma contains no part of it. It downloads the CLI from Google to your computer after you accept the terms. [Google's skills](https://github.com/android/skills) are under the Apache License 2.0.
+- **Where it is:** in the images folder of Forma, about 440 MB. Another Android CLI on your computer stays as it is.
+- **Updates:** only through Forma, with **Update** on that card or `forma android-setup`. Forma refuses the commands `sdk`, `emulator` and `update` of the CLI, because they would change its engine, images and devices behind its back.
+- **Checks:** Forma compares Google's package with the checksum in Google's list. That package holds a launcher, which then gets the main program from Google itself.
+- **Usage data:** Forma turns off the metrics of the CLI (`--no-metrics`).
+- **Skills** are instructions for AI agents. **Add the basic one** and **Add all** write them into the folders of the agents you use, such as `~/.claude/skills`. **Update** overwrites changes you made to them.
+
 ## Tests
 
 ```sh

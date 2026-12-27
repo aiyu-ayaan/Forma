@@ -1,3 +1,4 @@
+mod android;
 mod app;
 mod catalog;
 mod cli;
