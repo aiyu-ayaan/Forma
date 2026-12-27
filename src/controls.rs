@@ -3,13 +3,28 @@
 use crate::app::{CARD, MINT, PANEL, QUIET, RED};
 use crate::engine::{self, Running};
 use crate::store::valid_name;
+use crate::tools::{Files, Logs, Ports};
+use anyhow::Result;
 use eframe::egui::{self, Button, Frame, Id, RichText, Slider, TextEdit, Ui, ViewportBuilder, ViewportId};
 use std::fs;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-const PAGES: [&str; 8] =
-    ["Phone", "Cellular", "Battery", "Fingerprint", "Sensors", "Location", "Snapshots", "Clipboard"];
+const PAGES: [&str; 11] = [
+    "Phone",
+    "Cellular",
+    "Battery",
+    "Fingerprint",
+    "Sensors",
+    "Location",
+    "Snapshots",
+    "Clipboard",
+    "Files and apps",
+    "Ports",
+    "Log",
+];
+pub const FILES: usize = 8;
+pub const LOG: usize = 10;
 
 /// Name for the engine, name for people, unit, smallest and largest value.
 const SENSORS: [(&str, &str, &str, f32, f32); 6] = [
@@ -47,6 +62,18 @@ pub enum Request {
     Paste,
 }
 
+type Work = Box<dyn FnOnce(&Running) -> Result<String> + Send>;
+
+/// Does the work of this window one after the other and away from it, because it must stay fluid.
+pub struct Worker(Sender<Work>);
+
+impl Worker {
+    /// The text of the result appears below the page.
+    pub fn run(&self, work: impl FnOnce(&Running) -> Result<String> + Send + 'static) {
+        let _ = self.0.send(Box::new(work));
+    }
+}
+
 pub struct Controls {
     pub clipboard: String,
     page: usize,
@@ -63,33 +90,35 @@ pub struct Controls {
     values: Values,
     running: Running,
     answer: Arc<Mutex<Answer>>,
-    commands: Sender<Vec<String>>,
+    worker: Worker,
+    files: Files,
+    ports: Ports,
+    logs: Option<Logs>,
 }
 
 impl Controls {
-    pub fn new(ctx: &egui::Context, running: Running) -> Self {
+    pub fn new(ctx: &egui::Context, running: Running, page: usize) -> Self {
         let answer = Arc::<Mutex<Answer>>::default();
-        let (commands, received) = channel::<Vec<String>>();
+        let (commands, received) = channel::<Work>();
         let (slot, device, ctx) = (answer.clone(), running.clone(), ctx.clone());
-        // One after the other and away from the window, which must stay fluid. Ends with the window.
+        // Ends with the window.
         std::thread::spawn(move || {
             slot.lock().unwrap().values = Some(read(&device));
             ctx.request_repaint();
-            for command in received {
+            for work in received {
                 slot.lock().unwrap().busy = true;
                 ctx.request_repaint();
-                let words: Vec<&str> = command.iter().map(String::as_str).collect();
-                let result = engine::emu(&device, &words);
+                let result = work(&device);
                 let mut a = slot.lock().unwrap();
                 (a.busy, a.failed) = (false, result.is_err());
-                a.text = result.map_or_else(|e| format!("{e:#}"), |_| "Done".into());
+                a.text = result.unwrap_or_else(|e| format!("{e:#}"));
                 drop(a);
                 ctx.request_repaint();
             }
         });
         Self {
             clipboard: String::new(),
-            page: 0,
+            page,
             number: "5551234".into(),
             message: String::new(),
             signal: 4,
@@ -102,14 +131,19 @@ impl Controls {
             values: Values::default(),
             running,
             answer,
-            commands,
+            worker: Worker(commands),
+            files: Files::default(),
+            ports: Ports::default(),
+            logs: None,
         }
     }
 
     fn run(&self, command: &[&str]) {
         // The console reads line by line, so a line break in a text would start another command.
-        let command = command.iter().map(|w| w.replace(['\r', '\n'], " ")).collect();
-        let _ = self.commands.send(command);
+        let command: Vec<String> = command.iter().map(|w| w.replace(['\r', '\n'], " ")).collect();
+        self.worker.run(move |r| {
+            engine::emu(r, &command.iter().map(String::as_str).collect::<Vec<_>>()).map(|_| "Done".into())
+        });
     }
 
     /// Returns false when the user closes the window.
@@ -120,7 +154,7 @@ impl Controls {
         let window = ViewportBuilder::default()
             .with_title(format!("Extended controls - {}", self.running.name))
             .with_app_id(crate::APP)
-            .with_inner_size([620.0, 440.0])
+            .with_inner_size([680.0, 500.0])
             .with_min_inner_size([520.0, 360.0]);
         ctx.show_viewport_immediate(ViewportId::from_hash_of("controls"), window, |ui, _| {
             let mut request = Request::None;
@@ -146,7 +180,10 @@ impl Controls {
                     4 => request = self.sensors(ui),
                     5 => self.location(ui),
                     6 => self.snapshots(ui),
-                    _ => request = self.clipboard(ui),
+                    7 => request = self.clipboard(ui),
+                    FILES => self.files.show(ui, &self.worker),
+                    9 => self.ports.show(ui, &self.worker),
+                    _ => return self.log(ui),
                 }
                 ui.add_space(12.0);
                 let a = self.answer.lock().unwrap();
@@ -158,6 +195,20 @@ impl Controls {
             });
             (!ui.input(|i| i.viewport().close_requested()), request)
         })
+    }
+
+    fn log(&mut self, ui: &mut Ui) {
+        if self.logs.is_none() {
+            match Logs::follow(ui.ctx(), &self.running) {
+                Ok(logs) => self.logs = Some(logs),
+                Err(e) => {
+                    ui.colored_label(RED, format!("{e:#}"));
+                }
+            }
+        }
+        if let Some(logs) = &mut self.logs {
+            logs.show(ui);
+        }
     }
 
     fn phone(&mut self, ui: &mut Ui) {
@@ -337,7 +388,7 @@ fn released(r: &egui::Response) -> bool {
     r.drag_stopped() || r.changed() && !r.dragged()
 }
 
-fn quiet(text: &str) -> RichText {
+pub fn quiet(text: &str) -> RichText {
     RichText::new(text).color(QUIET)
 }
 

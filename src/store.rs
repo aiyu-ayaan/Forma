@@ -1,5 +1,6 @@
 //! Settings, folders and virtual devices on disk.
 
+use crate::download::human;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -56,6 +57,21 @@ impl Default for Settings {
     }
 }
 
+/// Each flavour has these for itself. All other settings, above all the folders, belong to both.
+const OWN: [&str; 3] = ["save_state", "sound", "default_device"];
+const SHARED_FILE: &str = "settings.json";
+
+type Values = serde_json::Map<String, serde_json::Value>;
+
+/// Nothing when there is no such file yet.
+fn read_values(file: &Path) -> Result<Option<Values>> {
+    match fs::read_to_string(file) {
+        Ok(t) => Ok(Some(serde_json::from_str(&t).with_context(|| format!("{} is damaged", file.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("Cannot read {}", file.display())),
+    }
+}
+
 /// The dev flavour uses the same folders, so both have the same images, devices and saved states.
 fn dirs() -> Option<directories::ProjectDirs> {
     directories::ProjectDirs::from("", "", "forma")
@@ -71,7 +87,11 @@ pub struct Device {
 #[derive(Clone)]
 pub struct Store {
     config_dir: PathBuf,
+    /// The file of the dev flavour for its own settings. The prod flavour keeps everything in the shared file.
+    own_file: Option<&'static str>,
     pub settings: Settings,
+    /// The settings as they were last read or written here.
+    saved: Values,
 }
 
 impl Store {
@@ -89,18 +109,84 @@ impl Store {
     }
 
     fn open_at(config_dir: PathBuf) -> Result<Self> {
-        let file = config_dir.join("settings.json");
-        let settings = match fs::read_to_string(&file) {
-            Ok(t) => serde_json::from_str(&t).with_context(|| format!("{} is damaged", file.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
-            Err(e) => return Err(e).with_context(|| format!("Cannot read {}", file.display())),
-        };
-        Ok(Self { config_dir, settings })
+        Self::open_as(config_dir, cfg!(feature = "dev").then_some("settings-dev.json"))
     }
 
-    pub fn save(&self) -> Result<()> {
+    fn open_as(config_dir: PathBuf, own_file: Option<&'static str>) -> Result<Self> {
+        let mut values = read_values(&config_dir.join(SHARED_FILE))?.unwrap_or_default();
+        let own = own_file.map(|f| read_values(&config_dir.join(f))).transpose()?.flatten();
+        // The dev flavour starts with the settings of the other one.
+        let first = own_file.is_some() && own.is_none() && !values.is_empty();
+        if let Some(own) = own {
+            values.retain(|key, _| !OWN.contains(&key.as_str()));
+            values.extend(own.into_iter().filter(|(key, _)| OWN.contains(&key.as_str())));
+        }
+        let settings: Settings = serde_json::from_value(values.into())
+            .with_context(|| format!("The settings in {} are damaged", config_dir.display()))?;
+        let mut store = Self { config_dir, own_file, saved: Values::new(), settings };
+        store.saved = store.values()?;
+        if first {
+            store.save()?;
+        }
+        Ok(store)
+    }
+
+    fn values(&self) -> Result<Values> {
+        match serde_json::to_value(&self.settings)? {
+            serde_json::Value::Object(values) => Ok(values),
+            _ => bail!("The settings are damaged"),
+        }
+    }
+
+    /// Writes only what changed here, because another window or flavour may have changed something else.
+    pub fn save(&mut self) -> Result<()> {
         fs::create_dir_all(self.avd_home())?;
-        write_atomic(&self.config_dir.join("settings.json"), &serde_json::to_string_pretty(&self.settings)?)
+        let now = self.values()?;
+        for file in [Some(SHARED_FILE), self.own_file].into_iter().flatten() {
+            let own = file != SHARED_FILE;
+            let here = |key: &str| self.own_file.is_none() || OWN.contains(&key) == own;
+            let path = self.config_dir.join(file);
+            let old = read_values(&path)?;
+            let mut new = old.clone().unwrap_or_default();
+            for (key, value) in now.iter().filter(|(key, _)| here(key)) {
+                if old.is_none() || self.saved.get(key) != Some(value) {
+                    new.insert(key.clone(), value.clone());
+                }
+            }
+            if old.as_ref() != Some(&new) {
+                write_atomic(&path, &serde_json::to_string_pretty(&new)?)?;
+            }
+        }
+        self.saved = now;
+        Ok(())
+    }
+
+    /// Holds the place of the one window with devices and settings. If another process has it, asks that window to
+    /// come to the front and returns nothing.
+    pub fn only_window(&self) -> Result<Option<fs::File>> {
+        fs::create_dir_all(&self.config_dir)?;
+        let lock = fs::File::create(self.config_dir.join(format!("{}.lock", crate::APP)))?;
+        match lock.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => {
+                fs::write(self.wanted_file(), "")?;
+                Ok(None)
+            }
+            other => {
+                other.context("Cannot lock the Forma window")?;
+                // A request that nobody heard.
+                self.window_wanted();
+                Ok(Some(lock))
+            }
+        }
+    }
+
+    fn wanted_file(&self) -> PathBuf {
+        self.config_dir.join(format!("{}.show", crate::APP))
+    }
+
+    /// True once after each such request.
+    pub fn window_wanted(&self) -> bool {
+        fs::remove_file(self.wanted_file()).is_ok()
     }
 
     pub fn accepted(&self, licence: &str, text: &str) -> bool {
@@ -178,6 +264,25 @@ impl Store {
         self.devices().into_iter().find(|d| d.name == name).with_context(|| format!("There is no device named {name}"))
     }
 
+    /// Whether this device can start: its folder, its Android version and some space must be there.
+    pub fn check_start(&self, device: &Device) -> Result<()> {
+        check_drive(&device.dir)?;
+        if !device.dir.join("config.ini").is_file() {
+            bail!("The data of {} is missing: {}", device.name, device.dir.display());
+        }
+        check_drive(&self.settings.images_dir)?;
+        if self.installed_revision(&device.image).is_none() {
+            bail!("The Android version of {} is not installed: {}", device.name, device.image);
+        }
+        // Android writes all the time, and a full drive can damage its files.
+        let free = fs4::available_space(&device.dir)?;
+        if free < START_SPACE {
+            let (free, least) = (human(free), human(START_SPACE));
+            bail!("Only {free} are free for {}. It needs at least {least}: {}", device.name, device.dir.display());
+        }
+        Ok(())
+    }
+
     /// Creates a resizable device: one device that can be a phone, foldable, tablet or desktop.
     pub fn create_device(&self, name: &str, image: &str) -> Result<Device> {
         if !valid_name(name) {
@@ -195,6 +300,7 @@ impl Store {
         if dir.exists() {
             bail!("{} already exists", dir.display());
         }
+        check_drive(&dir)?;
         fs::create_dir_all(&dir).with_context(|| format!("Cannot write to {}", dir.display()))?;
         fs::create_dir_all(self.avd_home())?;
         let arch = if abi == "arm64-v8a" { "arm64" } else { abi };
@@ -229,7 +335,7 @@ impl Store {
     /// Finds the engine, images and devices in `folder` and adds the ones Forma does not know yet.
     /// Nothing is copied, moved or changed there. Returns a line for each thing it found.
     pub fn scan(&self, folder: &Path) -> Result<Vec<String>> {
-        let folder = folder.canonicalize().with_context(|| format!("Cannot open {}", folder.display()))?;
+        let folder = full_path(folder)?;
         let mut report = Vec::new();
         let mut open = vec![(folder, 0)];
         while let Some((dir, depth)) = open.pop() {
@@ -250,14 +356,17 @@ impl Store {
     fn adopt_device(&self, dir: &Path) -> Result<Option<String>> {
         let ini = read_ini(&dir.join("config.ini"));
         let name = dir.file_stem().and_then(|n| n.to_str()).unwrap_or_default();
-        let image = ini.get("image.sysdir.1").map(|p| p.trim_matches('/').replace('/', ";")).unwrap_or_default();
+        let image = ini
+            .get("image.sysdir.1")
+            .map(|p| p.replace('\\', "/").trim_matches('/').replace('/', ";"))
+            .unwrap_or_default();
         // Android Studio's devices lack the layouts, and Forma would write over their saved state.
         let ours = ini.contains_key("hw.resizable.configs") && ini.get("AvdId").is_some_and(|id| id == name);
         if !ours || !valid_name(name) || image.split(';').count() != 4 || self.package_dir(&image).is_err() {
             return Ok(Some(format!("Skipped {}: Forma did not create it", dir.display())));
         }
         match self.devices().into_iter().find(|d| d.name.eq_ignore_ascii_case(name)) {
-            Some(d) if d.dir.canonicalize().is_ok_and(|known| known == dir) => return Ok(None),
+            Some(d) if full_path(&d.dir).is_ok_and(|known| known == dir) => return Ok(None),
             Some(d) if d.dir.exists() => {
                 return Ok(Some(format!("Skipped {}: another device is named {name}", dir.display())));
             }
@@ -273,27 +382,103 @@ impl Store {
         }
         // A link to a drive that is gone.
         if place.is_symlink() {
-            fs::remove_file(&place)?;
+            // Windows treats a link to a folder as a folder.
+            fs::remove_file(&place).or_else(|_| fs::remove_dir(&place))?;
         }
         fs::create_dir_all(place.parent().context("bad place")?)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir, &place).with_context(|| format!("Cannot link {}", place.display()))?;
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(dir, &place).with_context(|| format!("Cannot link {}", place.display()))?;
+        {
+            // A symbolic link needs administrator rights there, a junction does not.
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "mklink", "/J"]).arg(&place).arg(dir);
+            if !crate::engine::quiet(&mut command).output()?.status.success() {
+                bail!("Cannot link {}", place.display());
+            }
+        }
         Ok(Some(if id == "emulator" { "Android Emulator engine".into() } else { format!("Image {id}") }))
     }
 
     /// Removes the device and its user data. Callers must have a click by the user.
     pub fn delete_device(&self, name: &str) -> Result<()> {
-        let device = self.device(name)?;
-        // Only ever remove a folder that Forma laid out itself.
-        if device.dir.extension().is_none_or(|e| e != "avd") || !device.dir.join("config.ini").is_file() {
-            bail!("{} does not look like a device folder", device.dir.display());
-        }
+        let (device, _hold) = self.own_device(name)?;
         fs::remove_dir_all(&device.dir)?;
         fs::remove_file(self.avd_home().join(format!("{name}.ini")))?;
         self.clear_request(name);
         Ok(())
+    }
+
+    /// The device, kept from starting. Only ever change a folder that Forma laid out itself.
+    pub fn own_device(&self, name: &str) -> Result<(Device, fs::File)> {
+        self.device(name)?;
+        let hold = crate::engine::hold(self, name)?;
+        // Read again: before the hold it could still move.
+        let device = self.device(name)?;
+        check_drive(&device.dir)?;
+        if device.dir.extension().is_none_or(|e| e != "avd") || !device.dir.join("config.ini").is_file() {
+            bail!("{} does not look like a device folder", device.dir.display());
+        }
+        Ok((device, hold))
+    }
+
+    /// Removes all apps, files and snapshots; the next start sets Android up again. Callers must have a click by the
+    /// user.
+    pub fn wipe_device(&self, name: &str) -> Result<()> {
+        let (device, _hold) = self.own_device(name)?;
+        for entry in fs::read_dir(&device.dir)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            // Forma wrote only the first one; the engine makes all others. A video belongs to the user.
+            if file == "config.ini" || file.to_string_lossy().starts_with("forma-recording") {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the data of a device into `folder`, also on another drive. The old data goes only after the copy is
+    /// complete and in use.
+    pub fn move_device(&self, name: &str, folder: &Path) -> Result<()> {
+        let (device, _hold) = self.own_device(name)?;
+        check_drive(folder)?;
+        let folder = full_path(folder)?;
+        let to = folder.join(format!("{name}.avd"));
+        if to.exists() {
+            bail!("{} already exists", to.display());
+        }
+        if folder.starts_with(full_path(&device.dir)?) {
+            bail!("A device cannot move into its own folder");
+        }
+        // Works within one drive.
+        if fs::rename(&device.dir, &to).is_ok() {
+            return self.register(name, &device.image, &to).inspect_err(|_| {
+                let _ = fs::rename(&to, &device.dir);
+            });
+        }
+        let (size, free) = (size_of(&device.dir)?, fs4::available_space(&folder)?);
+        if free < size + START_SPACE {
+            bail!("Not enough space in {}: {} needed", folder.display(), human(size + START_SPACE));
+        }
+        let part = folder.join(format!("{name}.avd.part"));
+        if part.exists() {
+            fs::remove_dir_all(&part)?;
+        }
+        let copied = copy_folder(&device.dir, &part)
+            .and_then(|()| Ok(fs::rename(&part, &to)?))
+            .and_then(|()| self.register(name, &device.image, &to));
+        if let Err(e) = copied {
+            let _ = fs::remove_dir_all(&part);
+            let _ = fs::remove_dir_all(&to);
+            return Err(e.context("The device stays where it was"));
+        }
+        fs::remove_dir_all(&device.dir)
+            .with_context(|| format!("The device moved, but its old folder is still there: {}", device.dir.display()))
     }
 
     /// Removes the saved state, not the apps and files. A later start would otherwise go back to that old moment
@@ -327,6 +512,63 @@ impl Store {
     pub fn clear_request(&self, name: &str) {
         let _ = fs::remove_file(self.avd_home().join(format!("{name}.delete-request")));
     }
+}
+
+/// Free space that a device needs at its start.
+const START_SPACE: u64 = 2 << 30;
+
+/// An error when `path` is on a drive that is not connected.
+pub fn check_drive(path: &Path) -> Result<()> {
+    if drive_missing(path, Path::exists) {
+        bail!("The drive with {} is not connected", path.display());
+    }
+    Ok(())
+}
+
+/// Linux mounts drives in a few known folders. On Windows a missing drive has no folder at all.
+fn drive_missing(path: &Path, exists: impl Fn(&Path) -> bool) -> bool {
+    let Some(near) = path.ancestors().find(|a| exists(a)) else { return true };
+    let areas = ["/media", "/mnt", "/run/media"].map(Path::new);
+    // /media and /run/media hold a folder for each user, and the drives are in there.
+    let user = near.parent().is_some_and(|p| p == areas[0] || p == areas[2]);
+    near != path && (areas.contains(&near) || user)
+}
+
+/// `canonicalize` on Windows gives a form that the engine cannot read.
+fn full_path(path: &Path) -> Result<PathBuf> {
+    let full = if cfg!(windows) && path.exists() { std::path::absolute(path) } else { path.canonicalize() };
+    full.with_context(|| format!("Cannot open {}", path.display()))
+}
+
+fn size_of(folder: &Path) -> Result<u64> {
+    let mut size = 0;
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        size += if entry.file_type()?.is_dir() { size_of(&entry.path())? } else { entry.metadata()?.len() };
+    }
+    Ok(size)
+}
+
+fn copy_folder(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir(to).with_context(|| format!("Cannot write to {}", to.display()))?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (old, new) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type()?.is_dir() {
+            copy_folder(&old, &new)?;
+        } else if old.is_file() {
+            // Sockets that the engine left behind are no files.
+            fs::copy(&old, &new).with_context(|| format!("Cannot copy {}", old.display()))?;
+            if new.metadata()?.len() != old.metadata()?.len() {
+                bail!("{} was not copied completely", old.display());
+            }
+            // The original is removed after this, so the copy must be on the drive and not only in memory.
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(&new) {
+                file.sync_all()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A new file for a picture or a video of a device, in the user's own folder for them.
@@ -382,12 +624,12 @@ fn hash(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const IMAGE: &str = "system-images;android-37.2;google_apis_playstore;x86_64";
 
-    fn store(name: &str) -> (Store, PathBuf) {
+    pub fn store(name: &str) -> (Store, PathBuf) {
         let root = std::env::temp_dir().join(format!("forma-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut s = Store::open_at(root.join("config")).unwrap();
@@ -435,6 +677,57 @@ mod tests {
     }
 
     #[test]
+    fn wipe_and_move_keep_the_device() {
+        let (s, root) = store("move");
+        let image = s.package_dir(IMAGE).unwrap();
+        fs::create_dir_all(&image).unwrap();
+        fs::write(image.join(MARKER), "8").unwrap();
+        let old = s.create_device("one", IMAGE).unwrap().dir;
+        fs::create_dir_all(old.join("snapshots/mine")).unwrap();
+        for file in ["snapshots/mine/ram", "userdata-qemu.img", "forma-recording.webm"] {
+            fs::write(old.join(file), file).unwrap();
+        }
+        let copy = root.join("copy");
+        copy_folder(&old, &copy).unwrap();
+        assert_eq!(fs::read_to_string(copy.join("snapshots/mine/ram")).unwrap(), "snapshots/mine/ram");
+        assert_eq!(size_of(&copy).unwrap(), size_of(&old).unwrap());
+
+        let target = root.join("other");
+        assert!(s.move_device("one", &target).is_err(), "the folder must exist");
+        fs::create_dir(&target).unwrap();
+        assert!(s.move_device("one", &old).is_err() && old.exists(), "not into itself");
+        s.move_device("one", &target).unwrap();
+        let dir = s.device("one").unwrap().dir;
+        assert!(
+            dir.starts_with(full_path(&target).unwrap()) && dir.join("userdata-qemu.img").exists() && !old.exists()
+        );
+        assert!(s.move_device("one", &target).is_err(), "it is there already");
+
+        s.wipe_device("one").unwrap();
+        let mut left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["config.ini", "forma-recording.webm"]);
+
+        let hold = crate::engine::hold(&s, "one").unwrap();
+        assert!(s.wipe_device("one").is_err() && s.delete_device("one").is_err(), "not while it starts");
+        drop(hold);
+        s.delete_device("one").unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn notices_a_drive_that_is_not_connected() {
+        let missing = |path: &str, there: &[&str]| {
+            drive_missing(Path::new(path), |p| p == Path::new("/") || there.contains(&p.to_str().unwrap()))
+        };
+        assert!(missing("/media/a/Disk/Forma", &["/media", "/media/a"]));
+        assert!(missing("/mnt/disk/Forma", &["/mnt"]));
+        assert!(!missing("/media/a/Disk/Forma", &["/media", "/media/a", "/media/a/Disk"]));
+        assert!(!missing("/home/a/.local/share/forma", &["/home", "/home/a"]), "a folder that Forma still creates");
+    }
+
+    #[test]
     #[cfg(unix)]
     fn scan_finds_images_and_devices_of_another_setup() {
         let (old, old_root) = store("scan-old");
@@ -475,11 +768,53 @@ mod tests {
     }
 
     #[test]
+    fn only_one_window_and_it_hears_of_the_second() {
+        let (s, root) = store("only");
+        let first = s.only_window().unwrap();
+        assert!(first.is_some() && !s.window_wanted());
+        assert!(s.only_window().unwrap().is_none());
+        assert!(s.window_wanted() && !s.window_wanted());
+        drop(first);
+        assert!(s.only_window().unwrap().is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn licence_counts_only_for_the_accepted_text() {
         let (mut s, root) = store("licence");
         s.accept("l", "terms").unwrap();
         let again = Store::open_at(root.join("config")).unwrap();
         assert!(again.accepted("l", "terms") && !again.accepted("l", "new terms"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flavours_share_folders_and_keep_their_own_settings() {
+        let (_, root) = store("flavours");
+        let open = |own| Store::open_as(root.join("config"), own).unwrap();
+        let dev = Some("settings-dev.json");
+        let mut prod_window = open(None);
+        prod_window.settings.sound = Sound::Always;
+        prod_window.save().unwrap();
+        let mut dev_window = open(dev);
+        assert!(dev_window.settings.sound == Sound::Always, "starts with the settings of prod");
+
+        // Both windows are open and change different things.
+        dev_window.settings.images_dir = "/new/images".into();
+        dev_window.settings.sound = Sound::Never;
+        dev_window.settings.default_device = Some("two".into());
+        dev_window.save().unwrap();
+        prod_window.settings.save_state = false;
+        prod_window.save().unwrap();
+
+        let (prod, dev) = (open(None).settings, open(dev).settings);
+        assert_eq!(
+            (prod.images_dir.as_path(), dev.images_dir.as_path()),
+            (Path::new("/new/images"), Path::new("/new/images"))
+        );
+        assert!(prod.sound == Sound::Always && dev.sound == Sound::Never);
+        assert!(!prod.save_state && dev.save_state);
+        assert_eq!((prod.default_device, dev.default_device.as_deref()), (None, Some("two")));
         fs::remove_dir_all(root).unwrap();
     }
 

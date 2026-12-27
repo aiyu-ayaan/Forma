@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tonic::metadata::MetadataValue;
@@ -55,10 +56,30 @@ pub struct Running {
 }
 
 impl Running {
-    /// A crashed engine leaves its file behind, so on Linux the process counts too.
+    /// A crashed engine leaves its file behind, so the process counts too.
     pub fn alive(&self) -> bool {
-        announce_dir().is_some_and(|d| d.join(format!("pid_{}.ini", self.pid)).exists())
-            && (!cfg!(target_os = "linux") || Path::new(&format!("/proc/{}", self.pid)).exists())
+        announce_dir().is_some_and(|d| d.join(format!("pid_{}.ini", self.pid)).exists()) && process_runs(self.pid)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_runs(pid: u32) -> bool {
+    !cfg!(target_os = "linux") || Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(windows)]
+fn process_runs(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: the handle is checked, used only here and closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let runs = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        runs
     }
 }
 
@@ -77,8 +98,11 @@ impl Running {
             bail!("{} is already recording", self.name);
         }
         let video = self.dir.join(VIDEO);
-        let place = video.to_str().filter(|p| !p.contains(char::is_whitespace));
-        let place = place.context("The engine cannot record while the folder of the device has a space in its name")?;
+        // The console reads a backslash as an escape.
+        let place = video.to_str().map(|p| if cfg!(windows) { p.replace('\\', "/") } else { p.into() });
+        let place = place.filter(|p| !p.contains(char::is_whitespace));
+        let place =
+            &place.context("The engine cannot record while the folder of the device has a space in its name")?;
         let to = std::path::absolute(to)?;
         if !to.parent().is_some_and(Path::is_dir) {
             bail!("There is no folder for {}", to.display());
@@ -173,6 +197,36 @@ pub fn command(store: &Store) -> Result<Command> {
     Ok(command)
 }
 
+fn start_lock(store: &Store, name: &str) -> PathBuf {
+    store.avd_home().join(format!("{name}.start"))
+}
+
+/// Keeps a device from starting as long as the result lives. Fails while it starts or runs.
+pub fn hold(store: &Store, name: &str) -> Result<File> {
+    let lock = File::create(start_lock(store, name))?;
+    if lock.try_lock().is_err() || find(store, name).is_ok() {
+        bail!("{name} is in use. Stop it first");
+    }
+    Ok(lock)
+}
+
+/// Windows opens a console window for each program without this.
+pub fn quiet(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, CREATE_NO_WINDOW);
+    command
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// For a program that lives on when Forma ends or its terminal closes.
+pub fn detach(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    quiet(command)
+}
+
 /// Set to end a start that still waits for the engine.
 pub static GIVE_UP: AtomicBool = AtomicBool::new(false);
 
@@ -186,16 +240,16 @@ fn own_port(options: &[String]) -> Option<u32> {
 /// Starts a device and waits until the engine answers. Android itself still boots after that.
 /// `options` go to the engine as they are.
 pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> Result<Running> {
-    let device = store.device(name)?;
+    store.device(name)?;
     // One engine per device: a second start waits here and then finds the device running.
-    let lock = File::create(store.avd_home().join(format!("{name}.start")))?;
+    let lock = File::create(start_lock(store, name))?;
     lock.lock().context("Cannot lock the device")?;
     if let Ok(r) = find(store, name) {
         return Ok(r);
     }
-    if !device.dir.join("config.ini").is_file() {
-        bail!("The data of {name} is missing. Is the drive with {} connected?", device.dir.display());
-    }
+    // Read after the lock, because the device may have moved before it.
+    let device = store.device(name)?;
+    store.check_start(&device)?;
     store.add_modem(&device)?;
     let mut command = command(store)?;
     // The engine refuses a folder without these two.
@@ -227,10 +281,7 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
         // Not `-no-audio`: that removes the sound card from Android, and the saved state would no longer fit.
         command.env("QEMU_AUDIO_DRV", "none");
     }
-    // Devices outlive the Forma process that started them, also when its terminal closes.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command.spawn().context("The engine could not start")?;
+    let mut child = detach(&mut command).spawn().context("The engine could not start")?;
     let began = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -303,6 +354,15 @@ fn save_time(log: &str) -> Option<Duration> {
 }
 
 fn last_error(log: &str) -> String {
+    if log.contains("requires hardware acceleration") {
+        return if cfg!(windows) {
+            "It needs hardware virtualisation. Turn it on in the BIOS, and turn on \"Windows Hypervisor Platform\" \
+             under Windows features"
+        } else {
+            "It needs hardware virtualisation (KVM). Turn it on in the BIOS, and add your user to the group kvm"
+        }
+        .into();
+    }
     let find = |word: &str| log.lines().rev().find(|l| l.contains(word)).map(str::trim);
     find("FATAL").or(find("ERROR")).or(log.lines().last()).unwrap_or("It gave no reason").into()
 }
@@ -453,22 +513,119 @@ impl Control {
     }
 }
 
+const NO_ADB: &str = "adb was not found. Install Android platform-tools";
+
+/// The adb of the user, or else the one that Forma downloaded.
+pub fn find_adb(sdk: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+    let home = std::env::var_os("ANDROID_HOME").map(|h| PathBuf::from(h).join("platform-tools"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let folders = home.into_iter().chain(std::env::split_paths(&path)).chain([sdk.join("platform-tools")]);
+    folders.map(|f| f.join(name)).find(|p| p.is_file())
+}
+
+/// adb for one device.
+pub fn adb_command(r: &Running, args: &[&str]) -> Result<Command> {
+    static ADB: OnceLock<PathBuf> = OnceLock::new();
+    let exe = match ADB.get() {
+        Some(exe) => exe,
+        None => {
+            let found = find_adb(&Store::open()?.sdk_dir()).context(NO_ADB)?;
+            ADB.get_or_init(|| found)
+        }
+    };
+    let mut command = Command::new(exe);
+    command.args(["-s", &r.serial]).args(args).stdin(Stdio::null());
+    quiet(&mut command);
+    Ok(command)
+}
+
 /// Runs adb for one device and returns what it printed.
 pub fn adb(r: &Running, args: &[&str]) -> Result<Vec<u8>> {
-    let name = if cfg!(windows) { "adb.exe" } else { "adb" };
-    let own = std::env::var_os("ANDROID_HOME").map(|h| PathBuf::from(h).join("platform-tools").join(name));
-    let exe = own.filter(|p| p.is_file()).unwrap_or_else(|| name.into());
-    let Output { status, stdout, stderr } = Command::new(exe)
-        .args(["-s", &r.serial])
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .context("adb was not found. Install Android platform-tools")?;
+    let Output { status, stdout, stderr } = adb_command(r, args)?.output().context(NO_ADB)?;
     if !status.success() {
         let text = if stderr.is_empty() { &stdout } else { &stderr };
-        bail!("adb: {}", String::from_utf8_lossy(text).trim());
+        bail!("{}", explain(String::from_utf8_lossy(text).trim(), &r.name));
     }
     Ok(stdout)
+}
+
+fn explain(error: &str, device: &str) -> String {
+    // adb also says "not found" about files, so the whole form counts.
+    if error.contains("device offline") || error.contains("device '") && error.contains("' not found") {
+        return format!("{device} does not answer adb. Wait until Android has started and try again");
+    }
+    format!("adb: {error}")
+}
+
+pub fn install(r: &Running, apk: &Path) -> Result<()> {
+    adb(r, &["install", "-r", &apk.to_string_lossy()]).map(drop)
+}
+
+/// Where files from this computer go on a device.
+pub const INBOX: &str = "/sdcard/Download/";
+
+/// Copies a file or a folder to the device.
+pub fn push(r: &Running, file: &Path) -> Result<()> {
+    adb(r, &["push", &file.to_string_lossy(), INBOX]).map(drop)
+}
+
+/// What is in a folder of the device. Folders end in a slash.
+pub fn list_files(r: &Running, folder: &str) -> Result<Vec<String>> {
+    // The shell of the device reads the name, so it is quoted.
+    let out = adb(r, &["shell", &format!("ls -1Ap '{}'", folder.replace('\'', r"'\''"))])?;
+    Ok(String::from_utf8_lossy(&out).lines().map(|l| l.trim_end_matches('\r').to_string()).collect())
+}
+
+/// A port that leads from this computer to the device, or back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Port {
+    pub back: bool,
+    pub computer: u16,
+    pub device: u16,
+}
+
+impl Port {
+    fn way(&self) -> &'static str {
+        if self.back { "reverse" } else { "forward" }
+    }
+
+    /// The side that listens comes first.
+    fn ends(&self) -> [String; 2] {
+        let (from, to) = if self.back { (self.device, self.computer) } else { (self.computer, self.device) };
+        [from, to].map(|p| format!("tcp:{p}"))
+    }
+
+    pub fn open(&self, r: &Running) -> Result<()> {
+        let [from, to] = self.ends();
+        // Never take a port away from another device.
+        adb(r, &[self.way(), "--no-rebind", &from, &to]).map(drop)
+    }
+
+    pub fn close(&self, r: &Running) -> Result<()> {
+        adb(r, &[self.way(), "--remove", &self.ends()[0]]).map(drop)
+    }
+
+    pub fn all(r: &Running) -> Result<Vec<Self>> {
+        let mut ports = Vec::new();
+        for back in [false, true] {
+            let way = if back { "reverse" } else { "forward" };
+            let list = adb(r, &[way, "--list"])?;
+            ports.extend(String::from_utf8_lossy(&list).lines().filter_map(|l| Self::read(l, back, &r.serial)));
+        }
+        Ok(ports)
+    }
+
+    /// Reads a line like `emulator-5554 tcp:8080 tcp:80`. adb lists the forwards of all devices.
+    fn read(line: &str, back: bool, serial: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        if words.next()? != serial && !back {
+            return None;
+        }
+        let mut port = || words.next()?.strip_prefix("tcp:")?.parse().ok();
+        let (from, to) = (port()?, port()?);
+        Some(if back { Self { back, computer: to, device: from } } else { Self { back, computer: from, device: to } })
+    }
 }
 
 #[cfg(test)]
@@ -480,6 +637,23 @@ mod tests {
         let port = |line: &str| own_port(&line.split(' ').map(String::from).collect::<Vec<_>>());
         assert_eq!((port("-port 5570"), port("-verbose -ports 5580,5581")), (Some(5570), Some(5580)));
         assert_eq!((port("-port 5570 -grpc 9000"), port("-verbose"), port("-port")), (None, None, None));
+    }
+
+    #[test]
+    fn reads_the_ports_of_one_device() {
+        let read = |line: &str, back| Port::read(line, back, "emulator-5554");
+        let port = Port { back: false, computer: 8080, device: 80 };
+        assert_eq!(read("emulator-5554 tcp:8080 tcp:80", false), Some(port.clone()));
+        assert_eq!(port.ends(), ["tcp:8080", "tcp:80"]);
+        assert_eq!(read("emulator-5556 tcp:8080 tcp:80", false), None, "another device");
+        assert_eq!(read("host-13 tcp:80 tcp:8080", true), Some(Port { back: true, ..port }));
+        assert_eq!(read("emulator-5554 tcp:9 localabstract:x", false), None);
+    }
+
+    #[test]
+    fn explains_an_unreachable_device() {
+        assert!(explain("adb: device 'emulator-5554' not found", "one").starts_with("one does not answer"));
+        assert_eq!(explain("remote object '/x' not found", "one"), "adb: remote object '/x' not found");
     }
 
     #[test]

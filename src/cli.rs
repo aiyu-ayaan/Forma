@@ -563,6 +563,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn installs_the_appimage_and_not_its_mount() {
         let find = |exe: &str| outside(exe.into(), Some("/home/a/Forma.AppImage".into()), Some("/tmp/.mount_F".into()));

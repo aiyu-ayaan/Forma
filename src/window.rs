@@ -2,7 +2,7 @@
 //! Every device window is its own process, so one device never holds up another.
 
 use crate::app::{CARD, INK, LINE, MINT, PANEL, QUIET, RED, style};
-use crate::controls::{Controls, Request};
+use crate::controls::{self, Controls, Request};
 use crate::engine::{self, LAYOUTS, Running};
 use crate::screen::{Action, Session};
 use crate::store::{Store, capture_file};
@@ -149,9 +149,7 @@ pub fn spawn(name: &str, cold: bool) -> Result<Child> {
     let mut command = Command::new(std::env::current_exe()?);
     command.args(["-avd", name]).args(cold.then_some("-cold-boot"));
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    Ok(command.spawn()?)
+    Ok(engine::detach(&mut command).spawn()?)
 }
 
 /// What such a process reports at its end.
@@ -445,10 +443,16 @@ impl Window {
             if let Some(s) = &self.session {
                 ui.label(RichText::new(format!("{} · {}", self.name, s.running.serial)).color(QUIET).small());
             }
-            if let Some(s) = &self.session
-                && ui.button("Extended controls").on_hover_text("Calls, messages, battery, sensors and more").clicked()
-            {
-                self.controls = Some(Controls::new(ui.ctx(), s.running.clone()));
+            if let Some(s) = &self.session {
+                for (name, hint, page) in [
+                    ("Extended controls", "Calls, messages, battery, sensors and more", 0),
+                    ("Files and apps", "Install an APK, copy files to and from the device", controls::FILES),
+                    ("Log", "What Android and the apps write, with a filter", controls::LOG),
+                ] {
+                    if ui.button(name).on_hover_text(hint).clicked() {
+                        self.controls = Some(Controls::new(ui.ctx(), s.running.clone(), page));
+                    }
+                }
             }
             if ui.button("Devices and settings").clicked()
                 && let Err(e) = open_manager()
@@ -458,7 +462,11 @@ impl Window {
             if ui.button("Close window, keep running").clicked() {
                 self.leave = true;
             }
-            ui.label(RichText::new("Drop an APK on the screen to install it").color(QUIET).small());
+            ui.label(
+                RichText::new("Drop an APK on the screen to install it, or another file to copy it")
+                    .color(QUIET)
+                    .small(),
+            );
         });
     }
 
@@ -515,19 +523,21 @@ impl Window {
         }
     }
 
-    fn install_dropped(&mut self, ctx: &egui::Context) {
+    fn take_dropped(&mut self, ctx: &egui::Context) {
         let Some(session) = &self.session else { return };
         for file in ctx.input(|i| i.raw.dropped_files.clone()) {
             let path = file.path().to_path_buf();
-            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
-                continue;
-            }
-            self.notice = Some((format!("Installing {}", path.display()), Instant::now()));
+            let app = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+            let what = if app { "Installing" } else { "Copying" };
+            self.notice = Some((format!("{what} {}", path.display()), Instant::now()));
             let (running, view, ctx) = (session.running.clone(), session.view.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let result = engine::adb(&running, &["install", "-r", &path.to_string_lossy()]);
-                view.lock().unwrap().message =
-                    Some(result.map_or_else(|e| format!("{e:#}"), |_| "The app is installed".into()));
+                let result = if app {
+                    engine::install(&running, &path).map(|()| "The app is installed".into())
+                } else {
+                    engine::push(&running, &path).map(|()| format!("Copied to {}", engine::INBOX))
+                };
+                view.lock().unwrap().message = Some(result.unwrap_or_else(|e| format!("{e:#}")));
                 ctx.request_repaint();
             });
         }
@@ -553,7 +563,7 @@ impl eframe::App for Window {
         self.device(ui, body);
         self.toolbar(ui, Rect::from_min_size(pos2(body.right() + GAP, all.top()), BAR));
         self.outline(ui, all, body);
-        self.install_dropped(&ctx);
+        self.take_dropped(&ctx);
         self.extended(&ctx);
     }
 }
@@ -590,7 +600,7 @@ fn frame_controls(ui: &mut Ui, all: Rect) {
 }
 
 fn open_manager() -> Result<()> {
-    let mut child = Command::new(std::env::current_exe()?).arg("app").spawn()?;
+    let mut child = engine::detach(Command::new(std::env::current_exe()?).arg("app")).spawn()?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }

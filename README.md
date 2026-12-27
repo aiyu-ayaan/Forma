@@ -30,10 +30,14 @@ images directly from Google and never redistributes them.
 - **MCP server** on this computer only; deleting a device always needs your click in Forma
 - **Finds what you have**: adds images and devices from a folder without copying them
 - **One engine per device**, so a second start never damages the data
-- Installs an APK that you drop on the device window
+- **Files and apps**: install an APK, copy files to and from a device, by button or by dropping them on the window
+- **Log view** with a filter, and **port forwarding** in both directions
+- **Several devices at once**, for example to test an app on different versions of Android
+- **Move or wipe a device**, and a **Storage page** that shows what takes space and cleans up
+- **Drive check** before a start: a missing drive or a full one gives a clear message
 
-**Status:** early development, no release yet. It runs on Linux with an x86-64 processor and KVM. Windows is planned
-and not tested. In the Extended controls, location, fingerprint and loading a snapshot are not tested yet.
+**Status:** early development, no release yet. It runs on Linux with an x86-64 processor and KVM. An installer for
+Windows can be built, but Forma has not run on a real Windows computer yet. In the Extended controls, location, fingerprint and loading a snapshot are not tested yet.
 
 ## How it fits together
 
@@ -102,7 +106,7 @@ sudo apt install ./target/packages/forma_*_amd64.deb
 
 The package runs on Ubuntu 24.04 and later. The processor needs KVM: `forma -accel-check` tells whether it is ready. If access is missing, run `sudo usermod -aG kvm $USER` and log in again.
 
-There are two flavours. They install side by side and use the same settings, images, devices and saved states. A device runs in one of them at a time.
+There are two flavours. They install side by side and use the same images, devices, saved states and folders. Quick boot, sound and the default device are settings of each flavour, so a change in one does not touch the other. A device runs in one of them at a time.
 
 | Flavour | Package | Command |
 | --- | --- | --- |
@@ -111,13 +115,25 @@ There are two flavours. They install side by side and use the same settings, ima
 
 `packaging/build-deb.sh` without a name builds both.
 
+## Install on Windows
+
+Not tested on a real Windows computer yet. Build the installer on Linux (needs Docker):
+
+```sh
+packaging/build-windows.sh           # writes target/packages/Forma-0.1.0-setup.exe
+```
+
+It installs Forma for the current user without administrator rights, adds it to the Start menu and puts `forma` on the `PATH`. Images and devices stay when you remove Forma. The computer needs hardware virtualisation and the Windows feature "Windows Hypervisor Platform". If `adb` is missing, Forma downloads it from Google together with the first Android version.
+
 ## Build and run
 
 You need a current stable Rust and, for layouts, APK files and logs, `adb` on the `PATH`.
 
 ```sh
-cargo run --release                  # prod flavour
-cargo run --features dev             # dev flavour
+./run.sh                             # dev flavour: start your default device
+./run.sh prod                        # the same with the optimised prod flavour
+./run.sh app                         # open the window with devices, downloads and settings
+./run.sh prod list                   # any other command of forma
 ```
 
 The first start opens the device list. Choose the folders for images and devices under Settings before the first download. An image with Google Play needs several gigabytes.
@@ -179,8 +195,37 @@ A device starts with a quick boot: it continues from the state saved at the last
 | Location | Set a place. The device never learns where you are |
 | Snapshots | Save the device at this moment, load it again later, delete it |
 | Clipboard | Send text to the device or get it from there. Nothing is shared by itself |
+| Files and apps | Install an APK, send a file to the Download folder, look through the folders and save a file on this computer |
+| Ports | Let this computer reach a server on the device, or the device a server on this computer. Ports stay open until the device stops |
+| Log | What Android and the apps write, live. Filter by text and level, pause, copy |
+
+**More > Files and apps** and **More > Log** open these pages directly.
 
 Devices made by an earlier version get a modem and GPS at their next start, which is a full boot once.
+
+## Several devices, one device list
+
+Different devices can run at the same time. Each one uses about 4 GB of memory. The same device never runs twice. The window with devices, downloads and settings exists once for each flavour: opening Forma again brings it to the front.
+
+## Move, wipe and delete a device
+
+On the page Devices, **More** has three entries for a stopped device:
+
+- **Move to another folder** moves its data, also to another drive. The old data goes only after the copy is complete.
+- **Wipe** removes all apps, files and snapshots. The device starts like new.
+- **Delete** removes the device itself.
+
+## See and free storage
+
+The page **Storage** shows the size of the engine, each Android version, each device and unfinished downloads. For a device it lists apps and files, the saved state, your snapshots and the cache. **Clean up** removes what you tick:
+
+| Choice | What you lose |
+| --- | --- |
+| Unfinished downloads | Paused downloads start from zero |
+| Saved states and caches of stopped devices | The next start is a cold boot. Apps, files and your snapshots stay |
+| Android versions without a device | A new device needs the download again |
+
+The saved state is often the largest part, several GB for each device. It comes back at the next stop unless you choose Cold boot in Settings.
 
 ## Take screenshots and record
 

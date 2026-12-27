@@ -28,6 +28,9 @@ impl Package {
         if self.id == "emulator" {
             return format!("Emulator engine {}", dotted(&self.revision));
         }
+        if self.id == "platform-tools" {
+            return "Android platform tools".into();
+        }
         match android_version(&self.api) {
             Some(v) => format!("Android {v}"),
             None => format!("Android {}", self.api),
@@ -51,6 +54,8 @@ pub fn dotted(v: &[u32]) -> String {
 #[derive(Clone, Default)]
 pub struct Catalog {
     pub engine: Option<Package>,
+    /// Google's package with adb.
+    pub tools: Option<Package>,
     pub images: Vec<Package>,
     pub licences: HashMap<String, String>,
 }
@@ -60,6 +65,7 @@ impl Catalog {
         let mut catalog = Self::default();
         let abi = if cfg!(target_arch = "aarch64") { "arm64-v8a" } else { "x86_64" };
         let mut engines = parse(&get(&format!("{BASE}repository2-3.xml"))?, BASE, &mut catalog.licences)?;
+        catalog.tools = engines.iter().find(|p| p.id == "platform-tools").cloned();
         engines.retain(|p| p.id == "emulator");
         catalog.engine = engines.into_iter().max_by(|a, b| a.revision.cmp(&b.revision));
         for list in IMAGE_LISTS {
@@ -219,7 +225,7 @@ mod tests {
         assert_eq!(images.len(), 4, "one per id, preview channel left out");
         let mut engine = images[0].clone();
         engine.revision = vec![37, 3, 10];
-        let c = Catalog { engine: Some(engine), images, licences };
+        let c = Catalog { engine: Some(engine), images, licences, ..Default::default() };
         let best = c.recommended().unwrap();
         assert_eq!((best.api.as_str(), best.revision[0]), ("37.2", 8));
         assert_eq!(best.title(), "Android 17");

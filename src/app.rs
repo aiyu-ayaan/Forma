@@ -3,12 +3,14 @@
 use crate::catalog::{Catalog, Package};
 use crate::download::{self, Job, Jobs, Phase, human};
 use crate::engine::{self, Running};
+use crate::storage::Usage;
 use crate::store::{Device, Sound, Store};
 use crate::window;
 use crate::{APP, TITLE};
 use anyhow::Result;
 use eframe::egui::{self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +27,7 @@ pub const RED: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x80);
 enum Page {
     Versions,
     Devices,
+    Storage,
     Settings,
 }
 
@@ -38,6 +41,8 @@ struct Disk {
     free: Option<u64>,
     /// Free space for device data. `None`: the folder or its drive is not there.
     devices_free: Option<u64>,
+    /// Why a device cannot start, by its name.
+    problems: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -47,12 +52,36 @@ struct Shared {
     message: Mutex<Option<String>>,
     /// Devices whose window this one opened.
     windows: Mutex<HashSet<String>>,
+    /// Devices that Forma works on, with a word for it.
+    busy: Mutex<HashMap<String, &'static str>>,
+    /// Another start of Forma asked for this window.
+    wanted: AtomicBool,
+    /// The page to show when the window opens again.
+    page: Mutex<Option<Page>>,
+    usage: Mutex<Option<Usage>>,
+}
+
+/// What the user wants to free.
+enum Free {
+    Image(String),
+    Device(String),
+    Many { downloads: bool, states: bool, images: bool },
 }
 
 enum Dialog {
     Licence { image: String, id: String, text: String },
     Create { image: Package, name: String },
     Delete { name: String },
+    Wipe { name: String },
+    Free(Free),
+}
+
+/// What goes on when the window has to open again.
+#[derive(Clone)]
+struct Kept {
+    store: Arc<Mutex<Store>>,
+    shared: Arc<Shared>,
+    jobs: Jobs,
 }
 
 pub struct App {
@@ -67,10 +96,24 @@ pub struct App {
     images_dir: String,
     devices_dir: String,
     scan_dir: String,
+    /// Ends the watch of the disk together with this window.
+    alive: Arc<()>,
 }
 
 pub fn run() -> Result<()> {
     let store = Store::open()?;
+    let Some(_only) = store.only_window()? else { return Ok(()) };
+    let kept = Kept { store: Arc::new(Mutex::new(store)), shared: Arc::default(), jobs: Jobs::default() };
+    loop {
+        window(kept.clone())?;
+        // Wayland lets no program raise its window, but a new window opens in front.
+        if !kept.shared.wanted.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+    }
+}
+
+fn window(kept: Kept) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/kit/icon-192.png"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -81,7 +124,7 @@ pub fn run() -> Result<()> {
             .with_icon(icon),
         ..Default::default()
     };
-    eframe::run_native(APP, options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, store)?))))
+    eframe::run_native(APP, options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, kept)?))))
         .map_err(|e| anyhow::anyhow!("The window could not open: {e}"))
 }
 
@@ -189,22 +232,30 @@ fn choice<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]
 }
 
 impl App {
-    fn new(ctx: &egui::Context, store: Store) -> std::io::Result<Self> {
+    fn new(ctx: &egui::Context, kept: Kept) -> std::io::Result<Self> {
         style(ctx);
         let png = eframe::icon_data::from_png_bytes(include_bytes!(
             "../assets/logo/kit/forma-horizontal-mono-5be7a9-1200.png"
         ))
         .expect("the logo is part of the program");
         let image = egui::ColorImage::from_rgba_unmultiplied([png.width as usize, png.height as usize], &png.rgba);
+        let Kept { store, shared, jobs } = kept;
+        let page = shared.page.lock().unwrap().take().unwrap_or(Page::Versions);
+        let dirs = {
+            let store = store.lock().unwrap();
+            [&store.settings.images_dir, &store.settings.devices_dir].map(|d| d.display().to_string())
+        };
+        let [images_dir, devices_dir] = dirs;
         let app = Self {
             ctx: ctx.clone(),
-            images_dir: store.settings.images_dir.display().to_string(),
-            devices_dir: store.settings.devices_dir.display().to_string(),
+            images_dir,
+            devices_dir,
+            alive: Arc::new(()),
             scan_dir: String::new(),
-            store: Arc::new(Mutex::new(store)),
-            shared: Arc::default(),
-            jobs: Jobs::default(),
-            page: Page::Versions,
+            page,
+            store,
+            shared,
+            jobs,
             show_all: false,
             dialog: None,
             logo: ctx.load_texture(
@@ -213,7 +264,9 @@ impl App {
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             ),
         };
-        app.load_catalog();
+        if !matches!(*app.shared.catalog.lock().unwrap(), Some(Ok(_))) {
+            app.load_catalog();
+        }
         app.watch_disk();
         Ok(app)
     }
@@ -230,8 +283,9 @@ impl App {
 
     fn watch_disk(&self) {
         let (shared, store, ctx) = (self.shared.clone(), self.store.clone(), self.ctx.clone());
+        let alive = Arc::downgrade(&self.alive);
         std::thread::spawn(move || {
-            loop {
+            while alive.strong_count() > 0 {
                 let store = store.lock().unwrap().clone();
                 let devices = store.devices();
                 let mut ids = vec!["emulator".to_string()];
@@ -247,14 +301,75 @@ impl App {
                         .map(|d| d.name.clone())
                         .collect(),
                     running: engine::running(&devices),
+                    problems: devices
+                        .iter()
+                        .filter_map(|d| Some((d.name.clone(), store.check_start(d).err()?.to_string())))
+                        .collect(),
                     devices,
                     free: fs4::available_space(&store.settings.images_dir).ok(),
                     devices_free: fs4::available_space(&store.settings.devices_dir).ok(),
                 };
                 *shared.disk.lock().unwrap() = disk;
                 ctx.request_repaint();
-                std::thread::sleep(Duration::from_secs(1));
+                for _ in 0..5 {
+                    if store.window_wanted() {
+                        shared.wanted.store(true, Ordering::Relaxed);
+                        ctx.request_repaint();
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
+        });
+    }
+
+    /// Another start of Forma asked for this window.
+    fn come_forward(&self) {
+        if !self.shared.wanted.load(Ordering::Relaxed) {
+            return;
+        }
+        let ctx = &self.ctx;
+        let in_front = ctx.input(|i| i.viewport().focused == Some(true));
+        if in_front || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.shared.wanted.store(false, Ordering::Relaxed);
+        } else {
+            *self.shared.page.lock().unwrap() = Some(self.page);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Like `background`, and the device shows `word` for that time.
+    fn work_on(&self, name: &str, word: &'static str, work: impl FnOnce(&Store) -> Result<()> + Send + 'static) {
+        let (name, shared) = (name.to_string(), self.shared.clone());
+        shared.busy.lock().unwrap().insert(name.clone(), word);
+        self.background(move |store| {
+            let result = work(store);
+            shared.busy.lock().unwrap().remove(&name);
+            result
+        });
+    }
+
+    /// Asks for a folder and moves the device there.
+    fn move_device(&self, name: &str) {
+        let (device, shared) = (name.to_string(), self.shared.clone());
+        self.work_on(name, "Moving", move |store| {
+            let title = format!("Folder for {device}");
+            let Some(folder) = rfd::FileDialog::new().set_title(title).pick_folder() else { return Ok(()) };
+            store.move_device(&device, &folder)?;
+            *shared.message.lock().unwrap() = Some(format!("{device} is now in {}", folder.display()));
+            Ok(())
+        });
+    }
+
+    fn install_apk(&self, r: &Running) {
+        let (r, shared) = (r.clone(), self.shared.clone());
+        let name = r.name.clone();
+        self.work_on(&name, "Installing", move |_| {
+            let Some(apk) = crate::tools::pick_apk() else { return Ok(()) };
+            engine::install(&r, &apk)?;
+            *shared.message.lock().unwrap() = Some(format!("The app is installed on {}", r.name));
+            Ok(())
         });
     }
 
@@ -320,9 +435,12 @@ impl App {
             ui.label(RichText::new("Dev").color(MINT).small());
         }
         ui.add_space(12.0);
-        for (page, name) in
-            [(Page::Versions, "Android versions"), (Page::Devices, "Devices"), (Page::Settings, "Settings")]
-        {
+        for (page, name) in [
+            (Page::Versions, "Android versions"),
+            (Page::Devices, "Devices"),
+            (Page::Storage, "Storage"),
+            (Page::Settings, "Settings"),
+        ] {
             let on = self.page == page;
             let text = RichText::new(name).color(if on { MINT } else { QUIET });
             let button = Button::new(text)
@@ -330,6 +448,9 @@ impl App {
                 .min_size([ui.available_width(), 28.0].into());
             if ui.add(button).clicked() {
                 self.page = page;
+                if page == Page::Storage {
+                    self.measure();
+                }
             }
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -434,6 +555,8 @@ impl App {
         let default = self.store.lock().unwrap().default_device().map(|d| d.name);
         for d in &disk.devices {
             let opened = self.shared.windows.lock().unwrap().contains(&d.name);
+            let busy = self.shared.busy.lock().unwrap().get(&d.name).copied();
+            let runs = disk.running.iter().find(|r| r.name == d.name);
             card(ui, false, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
@@ -447,15 +570,24 @@ impl App {
                         });
                         ui.label(quiet(d.image.split(';').nth(1).unwrap_or_default().replace("android-", "API ")));
                         ui.label(quiet(d.dir.display().to_string()).small());
+                        if let Some(problem) = disk.problems.get(&d.name).filter(|_| runs.is_none() && busy.is_none()) {
+                            ui.label(RichText::new(problem).color(RED).small());
+                        }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(r) = disk.running.iter().find(|r| r.name == d.name) {
+                        if let Some(word) = busy {
+                            ui.label(quiet(word));
+                            ui.spinner();
+                        } else if let Some(r) = runs {
                             if !opened && ui.add(primary("Open")).clicked() {
                                 self.open(&d.name, false);
                             }
                             if ui.button("Stop").clicked() {
                                 let r = r.clone();
                                 self.background(move |_| engine::stop(&r));
+                            }
+                            if ui.button("Install APK").clicked() {
+                                self.install_apk(r);
                             }
                             ui.label(RichText::new(format!("Running · {}", r.serial)).color(MINT));
                         } else if opened {
@@ -468,14 +600,152 @@ impl App {
                             if ui.button("Cold boot").on_hover_text("Boot Android fresh this time").clicked() {
                                 self.open(&d.name, true);
                             }
-                            if ui.button("Delete").clicked() {
-                                self.dialog = Some(Dialog::Delete { name: d.name.clone() });
+                            ui.menu_button("More", |ui| {
+                                if ui.button("Move to another folder").clicked() {
+                                    self.move_device(&d.name);
+                                }
+                                if ui.button("Wipe").on_hover_text("Remove all apps and files").clicked() {
+                                    self.dialog = Some(Dialog::Wipe { name: d.name.clone() });
+                                }
+                                if ui.button("Delete").clicked() {
+                                    self.dialog = Some(Dialog::Delete { name: d.name.clone() });
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    /// Reads the sizes away from the window.
+    fn measure(&self) {
+        let shared = self.shared.clone();
+        self.background(move |store| {
+            let usage = store.usage();
+            *shared.usage.lock().unwrap() = Some(usage);
+            Ok(())
+        });
+    }
+
+    fn storage(&mut self, ui: &mut Ui) {
+        ui.heading("Storage");
+        let Some(usage) = self.shared.usage.lock().unwrap().clone() else {
+            ui.spinner();
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Forma uses {}", human(usage.total()))).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(primary("Clean up")).clicked() {
+                    let free = Free::Many { downloads: usage.downloads > 0, states: false, images: false };
+                    self.dialog = Some(Dialog::Free(free));
+                }
+                if ui.button("Measure again").clicked() {
+                    self.measure();
+                }
+            });
+        });
+
+        group(ui, "Devices");
+        if usage.devices.is_empty() {
+            ui.label(quiet("No device yet."));
+        }
+        let running = self.shared.disk.lock().unwrap().running.clone();
+        for d in &usage.devices {
+            card(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("{} · {}", d.name, human(d.total()))).strong());
+                        for (name, size) in [
+                            ("Apps and files", d.files),
+                            ("Saved state for the quick boot", d.state),
+                            ("Your snapshots", d.snapshots),
+                            ("Cache", d.cache),
+                        ] {
+                            if size > 0 {
+                                ui.label(quiet(format!("{name}: {}", human(size))).small());
+                            }
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.shared.busy.lock().unwrap().contains_key(&d.name) {
+                            ui.spinner();
+                        } else if running.iter().any(|r| r.name == d.name) {
+                            ui.label(quiet("Stop it to free space"));
+                        } else {
+                            if ui.button("Wipe").on_hover_text("Remove all apps and files").clicked() {
+                                self.dialog = Some(Dialog::Wipe { name: d.name.clone() });
+                            }
+                            let clear = Button::new("Clear state and cache");
+                            if ui.add_enabled(d.clearable() > 0, clear).clicked() {
+                                self.dialog = Some(Dialog::Free(Free::Device(d.name.clone())));
                             }
                         }
                     });
                 });
             });
         }
+
+        group(ui, "Android versions");
+        for i in &usage.images {
+            card(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("{} · {}", image_name(&i.id), human(i.size))).strong());
+                        let mut about = if i.users.is_empty() {
+                            "No device uses it".into()
+                        } else {
+                            format!("Used by {}", i.users.join(", "))
+                        };
+                        if i.linked {
+                            about += ". The files are in another folder and do not count here";
+                        }
+                        ui.label(quiet(about).small());
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add_enabled(i.users.is_empty(), Button::new("Remove")).clicked() {
+                            self.dialog = Some(Dialog::Free(Free::Image(i.id.clone())));
+                        }
+                    });
+                });
+            });
+        }
+
+        group(ui, "Other");
+        ui.label(format!("Emulator engine: {}", human(usage.engine)));
+        ui.label(format!("Unfinished downloads: {}", human(usage.downloads)));
+    }
+
+    fn free(&self, what: Free) {
+        let shared = self.shared.clone();
+        let work = move |store: &Store| {
+            let result = match what {
+                Free::Image(id) => store.remove_image(&id),
+                Free::Device(name) => store.clear_device(&name),
+                Free::Many { downloads, states, images } => (|| {
+                    let usage = store.usage();
+                    if downloads {
+                        store.clear_downloads()?;
+                    }
+                    if images {
+                        usage.unused().try_for_each(|i| store.remove_image(&i.id))?;
+                    }
+                    if states {
+                        let running = engine::running(&store.devices());
+                        let stopped = |name: &str| running.iter().all(|r| r.name != name);
+                        let mut devices = usage.devices.iter().filter(|d| d.clearable() > 0 && stopped(&d.name));
+                        devices.try_for_each(|d| store.clear_device(&d.name))?;
+                    }
+                    Ok(())
+                })(),
+            };
+            // Also after an error, because a part may be gone.
+            let usage = store.usage();
+            *shared.usage.lock().unwrap() = Some(usage);
+            result
+        };
+        self.background(work);
     }
 
     fn settings(&mut self, ui: &mut Ui) {
@@ -498,7 +768,7 @@ impl App {
             ),
             (
                 "Device data",
-                "Apps and files of new devices. Existing devices stay where they are.",
+                "Apps and files of new devices. To move an existing one, use More on the page Devices.",
                 &mut self.devices_dir,
                 &saved[1],
                 disk.devices_free,
@@ -680,6 +950,78 @@ impl App {
                         }
                     });
                 }
+                Dialog::Free(what) => {
+                    let usage = self.shared.usage.lock().unwrap().clone().unwrap_or_default();
+                    let ready = match what {
+                        Free::Image(id) => {
+                            ui.heading(format!("Remove {}?", image_name(id)));
+                            ui.label("You can download it again later.");
+                            true
+                        }
+                        Free::Device(name) => {
+                            ui.heading(format!("Clear the saved state and cache of {name}?"));
+                            ui.label("Apps, files and your snapshots stay. The next start boots Android fresh.");
+                            true
+                        }
+                        Free::Many { downloads, states, images } => {
+                            ui.heading("Clean up");
+                            let state = usage.devices.iter().map(|d| d.clearable()).sum();
+                            let image = usage.unused().map(|i| i.size).sum();
+                            for (value, name, size, warning) in [
+                                (&mut *downloads, "Unfinished downloads", usage.downloads, "They start from zero."),
+                                (
+                                    &mut *states,
+                                    "Saved states and caches of stopped devices",
+                                    state,
+                                    "Open apps lose what they have not saved. Installed apps and files stay.",
+                                ),
+                                (
+                                    &mut *images,
+                                    "Android versions without a device",
+                                    image,
+                                    "A new device needs the download again.",
+                                ),
+                            ] {
+                                let text = format!("{name} · {}", human(size));
+                                ui.add_enabled(size > 0, egui::Checkbox::new(value, text));
+                                ui.label(quiet(warning).small());
+                            }
+                            ui.label("To remove the apps and files of a device too, use Wipe on that device.");
+                            *downloads || *states || *images
+                        }
+                    };
+                    ui.add_space(6.0);
+                    ui.label("This cannot be undone.");
+                    ui.horizontal(|ui| {
+                        let remove = Button::new(RichText::new("Remove").color(INK)).fill(RED);
+                        if ui.add_enabled(ready, remove).clicked() {
+                            open = false;
+                            let nothing = Free::Many { downloads: false, states: false, images: false };
+                            self.free(std::mem::replace(what, nothing));
+                        }
+                        open &= !ui.button("Cancel").clicked();
+                    });
+                }
+                Dialog::Wipe { name } => {
+                    ui.heading(format!("Wipe {name}?"));
+                    ui.label(
+                        "All apps, files and snapshots on this device are removed, and it starts like new. \
+                         This cannot be undone.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.add(Button::new(RichText::new("Wipe device").color(INK)).fill(RED)).clicked() {
+                            open = false;
+                            let device = name.clone();
+                            let shared = self.shared.clone();
+                            self.work_on(name, "Wiping", move |s| {
+                                let result = s.wipe_device(&device);
+                                *shared.usage.lock().unwrap() = Some(s.usage());
+                                result
+                            });
+                        }
+                        open &= !ui.button("Keep it").clicked();
+                    });
+                }
             }
         });
         if let (true, Dialog::Delete { name }) = (response.should_close(), &dialog) {
@@ -692,6 +1034,14 @@ impl App {
             self.shared.disk.lock().unwrap().delete_requests.clear();
         }
     }
+}
+
+/// From an id like `system-images;android-37.2;google_apis_playstore;x86_64`.
+fn image_name(id: &str) -> String {
+    let mut parts = id.split(';').skip(1);
+    let api = parts.next().unwrap_or(id).replace("android-", "API ");
+    let store = parts.next().is_some_and(|tag| tag.contains("playstore"));
+    format!("{api}, {}", if store { "Play Store" } else { "Google APIs" })
 }
 
 /// Waits until the window of the device closes, and returns what it could not do.
@@ -761,10 +1111,12 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page {
                 Page::Versions => self.versions(ui),
                 Page::Devices => self.devices(ui),
+                Page::Storage => self.storage(ui),
                 Page::Settings => self.settings(ui),
             });
         });
         let ctx = self.ctx.clone();
         self.dialogs(&ctx);
+        self.come_forward();
     }
 }

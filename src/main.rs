@@ -6,7 +6,9 @@ mod download;
 mod engine;
 mod mcp;
 mod screen;
+mod storage;
 mod store;
+mod tools;
 mod window;
 
 /// Name of the command and the menu entry of this flavour. Settings and devices are shared.

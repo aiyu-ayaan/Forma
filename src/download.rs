@@ -109,6 +109,10 @@ pub fn needed(store: &Store, catalog: &Catalog, id: &str) -> Result<Vec<Package>
     if have.is_none_or(|h| h < image.min_engine) {
         list.push(engine.clone());
     }
+    // Layouts, apps, files and logs go through adb.
+    if crate::engine::find_adb(&store.sdk_dir()).is_none() {
+        list.extend(catalog.tools.clone());
+    }
     if image.id != engine.id {
         list.push(image.clone());
     }
@@ -128,13 +132,11 @@ pub fn agent() -> ureq::Agent {
 pub fn install(store: &Store, package: &Package, control: &Control) -> Result<()> {
     let target = store.package_dir(&package.id)?;
     let work = store.downloads_dir();
+    crate::store::check_drive(&work)?;
     fs::create_dir_all(&work).with_context(|| format!("Cannot write to {}", work.display()))?;
     let name = package.id.replace(';', "_");
 
-    let lock = File::create(work.join(format!("{name}.lock")))?;
-    if lock.try_lock().is_err() {
-        bail!("This download is already running in another Forma process");
-    }
+    let _lock = store.download_lock(&package.id)?;
     // The archive and its unpacked files exist side by side for a moment.
     let free = fs4::available_space(&work)?;
     if free < package.size * 5 {
