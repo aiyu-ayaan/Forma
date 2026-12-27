@@ -59,6 +59,7 @@ Priority: optional
 Homepage: https://github.com/aiyu-ayaan/Forma
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: $linked, $window, $engine, adb | google-android-platform-tools-installer, ca-certificates
+Recommends: xdg-desktop-portal
 Description: Run Android devices in their own window ($flavour)
  $title downloads Android system images from Google and runs them as devices,
  each in a compact window or headless, from the app, the command line or MCP.
