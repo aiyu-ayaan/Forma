@@ -48,6 +48,10 @@ pub struct Settings {
     pub max_copies: usize,
     /// Minutes until a device that nobody uses goes to sleep; 0 means never.
     pub sleep_after: u32,
+    /// Ask GitHub for a newer Forma when its window opens.
+    pub check_updates: bool,
+    /// The version for which the user chose Later.
+    pub skipped_update: Option<String>,
     /// The device that `forma` starts when no name is given.
     pub default_device: Option<String>,
 }
@@ -64,6 +68,8 @@ impl Default for Settings {
             copies: false,
             max_copies: 2,
             sleep_after: 0,
+            check_updates: true,
+            skipped_update: None,
             default_device: None,
         }
     }

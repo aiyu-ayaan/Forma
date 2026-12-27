@@ -6,6 +6,7 @@ use crate::download::{self, Job, Jobs, Phase, human};
 use crate::engine::{self, Running};
 use crate::storage::Usage;
 use crate::store::{Device, Settings, Sound, Store};
+use crate::update;
 use crate::window;
 use crate::{APP, TITLE};
 use anyhow::Result;
@@ -30,6 +31,8 @@ enum Page {
     Devices,
     Storage,
     Settings,
+    About,
+    Licences,
 }
 
 /// What is on disk, read once a second away from the window.
@@ -62,6 +65,12 @@ struct Shared {
     /// The page to show when the window opens again.
     page: Mutex<Option<Page>>,
     usage: Mutex<Option<Usage>>,
+    /// What GitHub said about a newer Forma.
+    news: Mutex<Option<Result<update::Found, String>>>,
+    /// The check at the start found one that the window has to offer.
+    offer: AtomicBool,
+    /// The new version is installed and wants to start.
+    updated: AtomicBool,
 }
 
 /// What the user wants to free.
@@ -77,6 +86,7 @@ enum Dialog {
     Delete { name: String },
     Wipe { name: String },
     Free(Free),
+    Update(update::Update),
 }
 
 /// What goes on when the window has to open again.
@@ -96,6 +106,7 @@ pub struct App {
     show_all: bool,
     dialog: Option<Dialog>,
     logo: egui::TextureHandle,
+    photo: egui::TextureHandle,
     images_dir: String,
     devices_dir: String,
     scan_dir: String,
@@ -105,10 +116,14 @@ pub struct App {
 
 pub fn run() -> Result<()> {
     let store = Store::open()?;
-    let Some(_only) = store.only_window()? else { return Ok(()) };
+    let Some(only) = store.only_window()? else { return Ok(()) };
     let kept = Kept { store: Arc::new(Mutex::new(store)), shared: Arc::default(), jobs: Jobs::default() };
     loop {
         window(kept.clone())?;
+        if kept.shared.updated.load(Ordering::Relaxed) {
+            drop(only);
+            return update::restart();
+        }
         // Wayland lets no program raise its window, but a new window opens in front.
         if !kept.shared.wanted.swap(false, Ordering::Relaxed) {
             return Ok(());
@@ -216,6 +231,49 @@ fn row(ui: &mut Ui, name: &str, hint: &str, control: impl FnOnce(&mut Ui, egui::
     ui.add_space(6.0);
 }
 
+/// Opens a page in the browser. The library that egui offers for it brings twenty more along.
+fn browse(url: &str) {
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let _ = engine::detach(std::process::Command::new(program).arg(url)).spawn();
+}
+
+/// The libraries inside Forma, written by `scripts/acknowledgements.py`.
+#[derive(serde::Deserialize)]
+struct Credits {
+    items: Vec<Credit>,
+    texts: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Credit {
+    name: String,
+    licence: String,
+    url: String,
+    /// Places in `Credits::texts`; many libraries share a text.
+    texts: Vec<usize>,
+}
+
+fn credits() -> &'static Credits {
+    static CREDITS: std::sync::LazyLock<Credits> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../assets/acknowledgements.json")).expect("the list is part of the program")
+    });
+    &CREDITS
+}
+
+/// Release notes. shortcut: only headings and points are shown as such, a Markdown renderer when notes need more.
+fn notes(ui: &mut Ui, text: &str, height: f32) {
+    egui::ScrollArea::vertical().id_salt("notes").max_height(height).show(ui, |ui| {
+        for line in text.lines() {
+            let line = line.replace("**", "").replace('`', "");
+            match (line.trim_start_matches('#'), line.strip_prefix("- ")) {
+                (title, _) if title.len() < line.len() => _ = ui.label(RichText::new(title.trim()).strong()),
+                (_, Some(point)) => _ = ui.label(quiet(format!("• {point}")).small()),
+                _ => _ = ui.label(quiet(line).small()),
+            }
+        }
+    });
+}
+
 fn path_field(ui: &mut Ui, value: &mut String, hint: &str) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(value).hint_text(hint).margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY),
@@ -237,11 +295,12 @@ fn choice<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]
 impl App {
     fn new(ctx: &egui::Context, kept: Kept) -> std::io::Result<Self> {
         style(ctx);
-        let png = eframe::icon_data::from_png_bytes(include_bytes!(
-            "../assets/logo/kit/forma-horizontal-mono-5be7a9-1200.png"
-        ))
-        .expect("the logo is part of the program");
-        let image = egui::ColorImage::from_rgba_unmultiplied([png.width as usize, png.height as usize], &png.rgba);
+        let picture = |name: &str, png: &[u8]| {
+            let png = eframe::icon_data::from_png_bytes(png).expect("the picture is part of the program");
+            let image = egui::ColorImage::from_rgba_unmultiplied([png.width as usize, png.height as usize], &png.rgba);
+            let smooth = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+            ctx.load_texture(name, image, smooth)
+        };
         let Kept { store, shared, jobs } = kept;
         let page = shared.page.lock().unwrap().take().unwrap_or(Page::Versions);
         let dirs = {
@@ -261,16 +320,17 @@ impl App {
             jobs,
             show_all: false,
             dialog: None,
-            logo: ctx.load_texture(
-                "logo",
-                image,
-                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
-            ),
+            logo: picture("logo", include_bytes!("../assets/logo/kit/forma-horizontal-mono-5be7a9-1200.png")),
+            photo: picture("photo", include_bytes!("../assets/developer.png")),
         };
         if !matches!(*app.shared.catalog.lock().unwrap(), Some(Ok(_))) {
             app.load_catalog();
         }
         app.watch_disk();
+        let check = app.store.lock().unwrap().settings.check_updates && update::Kind::find().is_some();
+        if check && app.shared.news.lock().unwrap().is_none() {
+            app.check_updates(true);
+        }
         Ok(app)
     }
 
@@ -444,8 +504,9 @@ impl App {
             (Page::Devices, "Devices"),
             (Page::Storage, "Storage"),
             (Page::Settings, "Settings"),
+            (Page::About, "About"),
         ] {
-            let on = self.page == page;
+            let on = self.page == page || (page, self.page) == (Page::About, Page::Licences);
             let text = RichText::new(name).color(if on { MINT } else { QUIET });
             let button = Button::new(text)
                 .fill(if on { INK } else { Color32::TRANSPARENT })
@@ -953,6 +1014,159 @@ impl App {
         });
     }
 
+    fn news(&self) -> Option<Result<update::Found, String>> {
+        self.shared.news.lock().unwrap().clone()
+    }
+
+    /// Asks GitHub for a newer Forma. `offer` shows it at once, unless the user chose Later for it.
+    fn check_updates(&self, offer: bool) {
+        *self.shared.news.lock().unwrap() = None;
+        let skipped = self.store.lock().unwrap().settings.skipped_update.clone();
+        let (shared, ctx) = (self.shared.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let found = update::check().map_err(|e| format!("{e:#}"));
+            let new = found.as_ref().ok().and_then(|f| f.update.as_ref());
+            let wanted = offer && new.is_some_and(|u| Some(&u.version) != skipped.as_ref());
+            *shared.news.lock().unwrap() = Some(found);
+            shared.offer.store(wanted, Ordering::Relaxed);
+            ctx.request_repaint();
+        });
+    }
+
+    fn update(&self, new: update::Update) {
+        let store = self.store.lock().unwrap().clone();
+        let (shared, ctx) = (self.shared.clone(), self.ctx.clone());
+        self.jobs.run(update::ID, move |job| {
+            *job.current.lock().unwrap() = format!("Forma {}", new.version);
+            let done = update::install(&store, &new, &job.control);
+            if done.is_ok() {
+                shared.updated.store(true, Ordering::Relaxed);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+            done
+        });
+    }
+
+    fn about(&mut self, ui: &mut Ui) {
+        ui.set_max_width(ui.available_width().min(780.0));
+        ui.heading("About");
+        let kind = update::Kind::find();
+
+        group(ui, "Forma");
+        for (name, value) in [
+            ("Version", update::VERSION),
+            ("Installed as", kind.map_or("Built from source", |k| k.name())),
+            ("Privacy", "Your devices and settings stay on this computer. Forma collects nothing."),
+        ] {
+            row(ui, name, "", |ui, _| _ = ui.label(value));
+        }
+        row(ui, "Source code", "", |ui, _| {
+            _ = ui.hyperlink_to("github.com/aiyu-ayaan/Forma", env!("CARGO_PKG_REPOSITORY"))
+        });
+
+        group(ui, "Updates");
+        if kind.is_none() {
+            ui.label(quiet("This Forma was built from source, so it does not update itself."));
+        } else {
+            self.updates(ui);
+        }
+
+        group(ui, "Developer");
+        ui.vertical_centered(|ui| {
+            ui.add_space(6.0);
+            ui.add(egui::Image::new((self.photo.id(), [80.0, 80.0].into())).corner_radius(40).alt_text("Photo"));
+            ui.label(RichText::new("aiyu-ayaan").size(16.0).strong());
+            ui.label(quiet("Designed and built by one developer."));
+            ui.hyperlink_to("github.com/aiyu-ayaan", "https://github.com/aiyu-ayaan");
+            ui.hyperlink_to("aiyu.co.in", "https://aiyu.co.in");
+        });
+
+        group(ui, "Open source");
+        ui.label("Forma is free software under the Apache License 2.0.");
+        ui.horizontal(|ui| {
+            if ui.button("Acknowledgements").clicked() {
+                self.page = Page::Licences;
+            }
+            ui.label(quiet("The open source libraries inside Forma and their licences").small());
+        });
+        ui.add_space(6.0);
+        let google = "Google's emulator engine and Android images come from Google under its own terms. Android is a \
+                      trademark of Google LLC. Forma is not affiliated with Google.";
+        ui.label(quiet(google).small());
+    }
+
+    fn licences(&mut self, ui: &mut Ui) {
+        ui.set_max_width(ui.available_width().min(780.0));
+        if ui.button("Back to About").clicked() {
+            self.page = Page::About;
+        }
+        ui.heading("Acknowledgements");
+        let Credits { items, texts } = credits();
+        ui.label(quiet(format!(
+            "Forma contains these {} open source works. Thank you to everyone behind them.",
+            items.len()
+        )));
+        ui.add_space(6.0);
+        for item in items {
+            let title = format!("{}   {}", item.name, item.licence);
+            egui::CollapsingHeader::new(title).id_salt(&item.name).show(ui, |ui| {
+                ui.hyperlink(&item.url);
+                for text in item.texts.iter().filter_map(|t| texts.get(*t)) {
+                    ui.separator();
+                    ui.label(quiet(text).small());
+                }
+            });
+        }
+    }
+
+    fn updates(&mut self, ui: &mut Ui) {
+        let job = self.jobs.get(update::ID);
+        let running = job.as_ref().is_some_and(|j| j.result.lock().unwrap().is_none());
+        let news = self.news();
+        row(ui, "Newer version", "From the releases on GitHub.", |ui, _| {
+            match &news {
+                None => _ = ui.label(quiet("Not checked yet")),
+                Some(Err(e)) => _ = ui.colored_label(RED, e),
+                Some(Ok(update::Found { update: None, .. })) => _ = ui.label("You have the newest version"),
+                Some(Ok(update::Found { update: Some(new), .. })) => {
+                    ui.label(RichText::new(format!("Forma {} is available", new.version)).color(MINT));
+                    if !running && ui.add(primary(format!("Update, {}", human(new.size)))).clicked() {
+                        self.update(new.clone());
+                    }
+                }
+            }
+            if let Some(job) = &job {
+                progress(ui, job);
+            }
+            if !running && ui.button("Check now").clicked() {
+                self.check_updates(false);
+            }
+        });
+        row(
+            ui,
+            "Check when Forma opens",
+            "Asks GitHub and shows a newer version. Nothing installs by itself.",
+            |ui, _| {
+                let mut store = self.store.lock().unwrap();
+                let before = store.settings.check_updates;
+                choice(ui, &mut store.settings.check_updates, &[(true, "On"), (false, "Off")]);
+                if store.settings.check_updates != before
+                    && let Err(e) = store.save()
+                {
+                    self.say(format!("{e:#}"));
+                }
+            },
+        );
+        if let Some(Ok(found)) = news.filter(|n| n.as_ref().is_ok_and(|f| !f.notes.is_empty())) {
+            ui.label(
+                RichText::new(format!("What is new in {}", found.update.map_or(update::VERSION.into(), |u| u.version)))
+                    .strong(),
+            );
+            notes(ui, &found.notes, 220.0);
+        }
+    }
+
     fn save_folders(&self) {
         let dirs = [&self.images_dir, &self.devices_dir].map(|d| std::path::PathBuf::from(d.trim()));
         if dirs.iter().any(|d| !d.is_absolute()) {
@@ -984,6 +1198,9 @@ impl App {
             // An AI client asked to delete a device: only a click here can allow it.
             let asked = self.shared.disk.lock().unwrap().delete_requests.first().cloned();
             self.dialog = asked.map(|name| Dialog::Delete { name });
+            if self.dialog.is_none() && self.shared.offer.swap(false, Ordering::Relaxed) {
+                self.dialog = self.news().and_then(|n| Some(Dialog::Update(n.ok()?.update?)));
+            }
         }
         let Some(mut dialog) = self.dialog.take() else {
             return;
@@ -1011,6 +1228,28 @@ impl App {
                             }
                         }
                         open &= !ui.button("Cancel").clicked();
+                    });
+                }
+                Dialog::Update(new) => {
+                    ui.heading(format!("Forma {} is available", new.version));
+                    ui.label(quiet(format!("You have {}. Your devices and settings stay.", update::VERSION)));
+                    if let Some(Ok(found)) = self.news() {
+                        notes(ui, &found.notes, 280.0);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add(primary(format!("Update, {}", human(new.size)))).clicked() {
+                            open = false;
+                            self.page = Page::About;
+                            self.update(new.clone());
+                        }
+                        if ui.button("Later").clicked() {
+                            open = false;
+                            let mut store = self.store.lock().unwrap();
+                            store.settings.skipped_update = Some(new.version.clone());
+                            if let Err(e) = store.save() {
+                                self.say(format!("{e:#}"));
+                            }
+                        }
                     });
                 }
                 Dialog::Create { image, name } => {
@@ -1210,10 +1449,35 @@ impl eframe::App for App {
                 Page::Devices => self.devices(ui),
                 Page::Storage => self.storage(ui),
                 Page::Settings => self.settings(ui),
+                Page::About => self.about(ui),
+                Page::Licences => self.licences(ui),
             });
         });
         let ctx = self.ctx.clone();
         self.dialogs(&ctx);
         self.come_forward();
+        self.ctx.output_mut(|o| {
+            o.commands.retain(|c| match c {
+                egui::OutputCommand::OpenUrl(link) => {
+                    browse(&link.url);
+                    false
+                }
+                _ => true,
+            })
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_library_comes_with_its_licence() {
+        let Credits { items, texts } = credits();
+        for item in items {
+            assert!(!item.licence.is_empty() && item.url.starts_with("https://"), "{}", item.name);
+            assert!(!item.texts.is_empty() && item.texts.iter().all(|t| *t < texts.len()), "{}", item.name);
+        }
     }
 }

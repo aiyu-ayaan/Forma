@@ -31,6 +31,7 @@ fs4 = "1"
 prost = "0.14"
 rmcp = { version = "3", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+ring = "0.17"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

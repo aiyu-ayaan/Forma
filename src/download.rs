@@ -77,31 +77,35 @@ impl Jobs {
                 bail!("Accept Google's licence in the Forma window first ({})", p.licence);
             }
         }
+        let store = store.clone();
+        let cli = id == crate::android::ID;
+        self.run(id, move |job| {
+            for p in &needed {
+                *job.current.lock().unwrap() = p.title();
+                install(&store, p, &job.control)?;
+            }
+            if cli {
+                *job.current.lock().unwrap() = "Google's Android CLI, main program".into();
+                job.control.update(|p| p.phase = Phase::Finishing);
+                crate::android::finish(&store)?;
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+
+    /// Does `work` in the background, unless the same job runs already.
+    pub fn run(&self, id: &str, work: impl FnOnce(&Job) -> Result<()> + Send + 'static) {
         let mut jobs = self.0.lock().unwrap();
         if jobs.get(id).is_some_and(|j| j.result.lock().unwrap().is_none()) {
-            return Ok(());
+            return;
         }
         let job = Arc::new(Job::default());
         jobs.insert(id.into(), job.clone());
-        let store = store.clone();
-        let cli = id == crate::android::ID;
         std::thread::spawn(move || {
-            let run = || {
-                for p in &needed {
-                    *job.current.lock().unwrap() = p.title();
-                    install(&store, p, &job.control)?;
-                }
-                if cli {
-                    *job.current.lock().unwrap() = "Google's Android CLI, main program".into();
-                    job.control.update(|p| p.phase = Phase::Finishing);
-                    crate::android::finish(&store)?;
-                }
-                anyhow::Ok(())
-            };
-            let result = run().map_err(|e| format!("{e:#}"));
+            let result = work(&job).map_err(|e| format!("{e:#}"));
             *job.result.lock().unwrap() = Some(result);
         });
-        Ok(())
     }
 }
 
@@ -157,7 +161,7 @@ pub fn install(store: &Store, package: &Package, control: &Control) -> Result<()
     }
 
     let part = work.join(format!("{name}-{}.part", package.sha1));
-    fetch(package, &part, control)?;
+    get(&package.url, package.size, &package.sha1, &part, control)?;
 
     let unpacked = work.join(format!("{name}.unpack"));
     control.update(|p| p.phase = Phase::Unpacking);
@@ -182,12 +186,12 @@ pub fn install(store: &Store, package: &Package, control: &Control) -> Result<()
 }
 
 /// Brings `part` to its full size and checks it. A wrong file is removed, so the next try starts clean.
-fn fetch(package: &Package, part: &Path, control: &Control) -> Result<()> {
+pub fn get(url: &str, size: u64, sum: &str, part: &Path, control: &Control) -> Result<()> {
     let mut have = part.metadata().map_or(0, |m| m.len());
-    control.update(|p| *p = Progress { done: have, total: package.size, ..Default::default() });
-    if have < package.size {
-        // Google otherwise answers with gzip, and a range of a gzip stream cannot be unpacked.
-        let mut request = agent().get(&package.url).header("Accept-Encoding", "identity");
+    control.update(|p| *p = Progress { done: have, total: size, ..Default::default() });
+    if have < size {
+        // The server otherwise answers with gzip, and a range of a gzip stream cannot be unpacked.
+        let mut request = agent().get(url).header("Accept-Encoding", "identity");
         if have > 0 {
             request = request.header("Range", format!("bytes={have}-"));
         }
@@ -216,17 +220,32 @@ fn fetch(package: &Package, part: &Path, control: &Control) -> Result<()> {
             control.update(|p| (p.done, p.bytes_per_second) = (have, speed));
         }
         file.sync_all()?;
-        if have < package.size {
+        if have < size {
             bail!("The connection was lost. Resume to continue");
         }
     }
 
     control.update(|p| p.phase = Phase::Checking);
-    if hash_file(part)? != package.sha1 {
+    // Google gives a SHA-1, GitHub a SHA-256.
+    let found = if sum.len() == 64 { sha256(part)? } else { hash_file(part)? };
+    if found != sum {
         fs::remove_file(part)?;
-        bail!("The checksum does not match Google's list. The file was removed, download it again");
+        bail!("The checksum does not match. The file was removed, download it again");
     }
     Ok(())
+}
+
+fn sha256(file: &Path) -> Result<String> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut file = File::open(file)?;
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect());
+        }
+        hash.update(&buffer[..n]);
+    }
 }
 
 /// SHA-1 of a file, as Google's list gives it.
@@ -270,21 +289,6 @@ mod tests {
         (url, handle)
     }
 
-    fn package(url: String, size: u64, sha1: &str) -> Package {
-        Package {
-            id: "emulator".into(),
-            api: String::new(),
-            revision: vec![1],
-            size,
-            sha1: sha1.into(),
-            url,
-            licence: "l".into(),
-            play_store: false,
-            min_engine: vec![],
-            special: false,
-        }
-    }
-
     const HELLO_SHA1: &str = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d";
 
     #[test]
@@ -292,7 +296,7 @@ mod tests {
         let part = std::env::temp_dir().join(format!("forma-resume-{}", std::process::id()));
         fs::write(&part, "he").unwrap();
         let (url, server) = serve(b"hello");
-        fetch(&package(url, 5, HELLO_SHA1), &part, &Control::default()).unwrap();
+        get(&url, 5, HELLO_SHA1, &part, &Control::default()).unwrap();
         let request = server.join().unwrap();
         assert!(request.contains("range: bytes=2-") && request.contains("accept-encoding: identity"), "{request}");
         assert_eq!(fs::read(&part).unwrap(), b"hello");
@@ -303,7 +307,7 @@ mod tests {
     fn removes_a_file_with_a_wrong_checksum() {
         let part = std::env::temp_dir().join(format!("forma-bad-{}", std::process::id()));
         let (url, server) = serve(b"hellO");
-        let error = fetch(&package(url, 5, HELLO_SHA1), &part, &Control::default()).unwrap_err();
+        let error = get(&url, 5, HELLO_SHA1, &part, &Control::default()).unwrap_err();
         server.join().unwrap();
         assert!(error.to_string().contains("checksum"));
         assert!(!part.exists());

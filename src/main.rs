@@ -12,6 +12,7 @@ mod storage;
 mod store;
 mod tools;
 mod ui;
+mod update;
 mod window;
 
 /// Name of the command and the menu entry of this flavour. Settings and devices are shared.

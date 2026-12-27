@@ -3,7 +3,7 @@
 use crate::engine::{self, Control, Running};
 use crate::spec::{self, Spec};
 use crate::store::{Store, capture_file};
-use crate::{APP, TITLE, android, app, mcp, window};
+use crate::{APP, TITLE, android, app, mcp, update, window};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
@@ -30,6 +30,7 @@ Forma runs Android devices in their own window.
   forma down [FILE]       stop that device and its copies
   forma app               open the window with devices, downloads and settings
   forma mcp               let an AI client control Forma
+  forma update            get the newest Forma
 
 The command runs as long as the device. Ctrl+C saves the state and stops the device.
 Press it again to return at once and let the device finish alone.
@@ -86,6 +87,7 @@ enum Command {
     Reset(Option<String>),
     Pause(Option<String>),
     Resume(Option<String>),
+    Update,
     AndroidSetup {
         accept: bool,
     },
@@ -183,6 +185,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         Some("reset") => return Ok(Command::Reset(args.nth(1))),
         Some("pause") => return Ok(Command::Pause(args.nth(1))),
         Some("resume") => return Ok(Command::Resume(args.nth(1))),
+        Some("update") => return Ok(Command::Update),
         Some("android-setup") => {
             let accept = match args.nth(1).as_deref() {
                 None => false,
@@ -303,6 +306,14 @@ pub fn run() -> Result<()> {
         Command::Reset(name) => engine::reset(&the_running(name)?),
         Command::Pause(name) => engine::pause(&the_running(name)?),
         Command::Resume(name) => engine::wake(&the_running(name)?),
+        Command::Update => {
+            let Some(new) = update::check()?.update else {
+                println!("Forma {} is the newest version", update::VERSION);
+                return Ok(());
+            };
+            println!("Forma {} replaces {}", new.version, update::VERSION);
+            update::install(&Store::open()?, &new, &Default::default())
+        }
         Command::AndroidSetup { accept } => {
             let mut store = Store::open()?;
             spec::download(&mut store, android::ID, accept, &|line| eprintln!("{line}"))?;
@@ -451,7 +462,11 @@ fn start(mut s: Start) -> Result<()> {
 
 /// The file that starts Forma. An AppImage runs from a mount that is gone afterwards, so there it is the AppImage.
 pub fn program() -> std::io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
+    let mut exe = std::env::current_exe()?;
+    // Linux says so after an update replaced the file of a program that still runs.
+    if let Some(path) = exe.to_str().and_then(|e| e.strip_suffix(" (deleted)")) {
+        exe = path.into();
+    }
     Ok(outside(exe, std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")))
 }
 
@@ -656,6 +671,7 @@ mod tests {
         assert_eq!(read("android-setup --accept-licence").unwrap(), Command::AndroidSetup { accept: true });
         let docs = ["docs", "search", "--help"].map(String::from).into();
         assert_eq!(read("android docs search --help").unwrap(), Command::Android(docs));
+        assert_eq!(read("update").unwrap(), Command::Update);
         assert_eq!(read("plan").unwrap(), Command::Plan(spec::FILE.into()));
         let capture = Capture { name: Some("one".into()), file: Some("a.webm".into()), seconds: Some(5) };
         assert_eq!(read("record one -o a.webm --time-limit 5").unwrap(), Command::Record(capture));

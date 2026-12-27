@@ -1266,6 +1266,7 @@ dependencies = [
  "prost",
  "protox",
  "rfd",
+ "ring",
  "rmcp",
  "roxmltree",
  "serde",
