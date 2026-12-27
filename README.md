@@ -2,6 +2,8 @@
 
 # Forma
 
+[![Release](https://img.shields.io/github/actions/workflow/status/aiyu-ayaan/Forma/release.yml?branch=master&label=release&logo=githubactions&logoColor=white)](https://github.com/aiyu-ayaan/Forma/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/aiyu-ayaan/Forma?include_prereleases&label=version&logo=github)](https://github.com/aiyu-ayaan/Forma/releases)
 [![License: Apache-2.0](https://img.shields.io/github/license/aiyu-ayaan/Forma)](LICENSE)
 [![Last commit](https://img.shields.io/github/last-commit/aiyu-ayaan/Forma/master)](https://github.com/aiyu-ayaan/Forma/commits/master)
 [![Open issues](https://img.shields.io/github/issues/aiyu-ayaan/Forma)](https://github.com/aiyu-ayaan/Forma/issues)
@@ -10,7 +12,7 @@
 ![egui](https://img.shields.io/badge/interface-egui-5BE7A9)
 ![Android](https://img.shields.io/badge/runs-Android%20images-3DDC84?logo=android&logoColor=white)
 ![MCP](https://img.shields.io/badge/AI%20agents-MCP%20server-1A1A1A)
-![Platform](https://img.shields.io/badge/platform-Linux%20x86--64-informational?logo=linux&logoColor=white)
+![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-informational)
 
 A desktop app that downloads Android system images, runs them and shows each device in its own compact
 window, like the Android Emulator. One command, `forma`, starts your default device, and an MCP server lets
@@ -34,12 +36,16 @@ images directly from Google and never redistributes them.
 - **Log view** with a filter, and **port forwarding** in both directions
 - **Devices as code**: `forma.toml` declares a device with its apps, permissions, files and settings, and `forma up` makes it so
 - **Throwaway copies**: start a device many times from one saved state, within seconds, without changing it
+- **Updates inside the app**: Forma offers a newer version with its release notes and installs it after your click
+- **Sleep when not used**: a device nobody uses saves its state and frees its memory, and continues at the next click
+- **Google's Android CLI** as an optional download for AI agents, with updates through Forma
 - **Several devices at once**, for example to test an app on different versions of Android
 - **Move or wipe a device**, and a **Storage page** that shows what takes space and cleans up
 - **Drive check** before a start: a missing drive or a full one gives a clear message
 
-**Status:** early development, no release yet. It runs on Linux with an x86-64 processor and KVM. An installer for
-Windows can be built, but Forma has not run on a real Windows computer yet. In the Extended controls, location, fingerprint and loading a snapshot are not tested yet.
+**Status:** tested on Linux with an x86-64 processor and KVM. On Windows the installer and the command line work, but
+no device has been started on a real Windows computer yet. In the Extended controls, location, fingerprint and
+loading a snapshot are not tested yet.
 
 ## How it fits together
 
@@ -97,35 +103,60 @@ keeps running, and the device list can close without stopping anything.
   <img src="assets/screenshots/settings.png" alt="Settings for storage, quick boot, sound and AI clients" width="49%" />
 </p>
 
-## Install on Ubuntu or Debian
+## Download
 
-Build the package (needs Docker) and install it. `apt` installs every library that Forma and Google's engine need, and `adb`.
+Get the newest files from the [releases page](https://github.com/aiyu-ayaan/Forma/releases/latest):
 
-```sh
-packaging/build-deb.sh prod
-sudo apt install ./target/packages/forma_*_amd64.deb
-```
+| System | File |
+| --- | --- |
+| Linux, any distribution with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36) | `Forma-<version>.AppImage` |
+| Ubuntu 22.04, Debian 12, or later | `forma_<version>_amd64.deb` |
+| Windows, 64 bit | `Forma-<version>-setup.exe` |
 
-The package runs on Ubuntu 24.04 and later. The processor needs KVM: `forma -accel-check` tells whether it is ready. If access is missing, run `sudo usermod -aG kvm $USER` and log in again.
+What changed is in the [changelog](CHANGELOG.md).
 
-There are two flavours. They install side by side and use the same images, devices, saved states and folders. Quick boot, sound and the default device are settings of each flavour, so a change in one does not touch the other. A device runs in one of them at a time.
+### Requirements
 
-| Flavour | Package | Command |
-| --- | --- | --- |
-| prod | `forma` | `forma` |
-| dev | `forma-dev` | `forma-dev` |
+- An x86-64 processor with hardware virtualisation turned on: KVM on Linux, the feature "Windows Hypervisor Platform" on Windows
+- About 5 GB of free memory for each running device with a current Android
+- Several gigabytes on the drive for each Android version and each device
 
-`packaging/build-deb.sh` without a name builds both.
-
-## Install on Windows
-
-Not tested on a real Windows computer yet. Build the installer on Linux (needs Docker):
+### Linux, with one command
 
 ```sh
-packaging/build-windows.sh           # writes target/packages/Forma-0.1.0-setup.exe
+curl -fsSL https://raw.githubusercontent.com/aiyu-ayaan/Forma/master/scripts/install-linux.sh | sh
+# ... | sh -s -- --channel beta     beta builds too (or alpha)
+# ... | sh -s -- --version 1.0.0    a specific release
+# ... | sh -s -- --uninstall        remove it; devices, images and settings are kept
 ```
 
-It installs Forma for the current user without administrator rights, adds it to the Start menu and puts `forma` on the `PATH`. Images and devices stay when you remove Forma. The computer needs hardware virtualisation and the Windows feature "Windows Hypervisor Platform". If `adb` is missing, Forma downloads it from Google together with the first Android version.
+It needs no administrator rights. The [script](scripts/install-linux.sh) puts the AppImage into `~/.local/share/forma-app`, adds the menu entry with the logo and links the command `forma` into `~/.local/bin`. Google's engine also needs some common libraries, such as PulseAudio's and NSS, that a desktop normally has. With the Debian package `apt` takes care of them.
+
+### Debian package
+
+```sh
+sudo apt install ./forma_*_amd64.deb
+```
+
+`apt` installs every library that Forma and Google's engine need, and `adb`. `forma -accel-check` tells whether KVM is ready. If access is missing, run `sudo usermod -aG kvm $USER` and log in again.
+
+### Windows
+
+Run the installer. It installs Forma for the current user without administrator rights, adds it to the Start menu and puts `forma` on the `PATH`. Images and devices stay when you remove Forma. If `adb` is missing, Forma downloads it from Google together with the first Android version.
+
+The installer is not signed, so Windows may show a warning at the first start. Starting a device is not tested on a real Windows computer yet; please [report](https://github.com/aiyu-ayaan/Forma/issues) what you find.
+
+### Updates
+
+Forma asks GitHub for a newer version when its window opens and shows what is new. Nothing installs before you click **Update**. The page **About** checks at any time and turns the check at the start off, and `forma update` does the same in a terminal.
+
+| Installed as | What Update does |
+| --- | --- |
+| AppImage | Replaces its own file and opens again. Devices that run stay on |
+| Debian package | Downloads the new package and installs it with `apt`; your system asks for the password |
+| Windows installer | Downloads the new installer and starts it. Stop your devices first |
+
+Forma compares every download with the SHA-256 checksum that GitHub lists for it. Images, devices and settings stay. A Forma that you built yourself does not update itself.
 
 ## Build and run
 
@@ -141,6 +172,22 @@ You need a current stable Rust and, for layouts, APK files and logs, `adb` on th
 The first start opens the device list. Choose the folders for images and devices under Settings before the first download. An image with Google Play needs several gigabytes.
 
 On Linux the first time the device list opens, Forma adds itself to the app menu and links the `forma` command into `~/.local/bin`, unless a `forma` command exists already. If your shell does not find it, add that folder to your `PATH`.
+
+### Build the packages
+
+Both builds run on Linux and need Docker. The files land in `target/packages`.
+
+```sh
+packaging/build-linux.sh prod        # the Debian package and the AppImage; without a name also the dev flavour
+packaging/build-windows.sh           # the installer for Windows
+```
+
+There are two flavours. They install side by side and use the same images, devices, saved states and folders. Quick boot, sound and the default device are settings of each flavour, so a change in one does not touch the other. A device runs in one of them at a time.
+
+| Flavour | Package | Command |
+| --- | --- | --- |
+| prod | `forma` | `forma` |
+| dev | `forma-dev` | `forma-dev` |
 
 ## Command line
 
@@ -387,9 +434,48 @@ AI agents use it through the MCP tool `android_cli`. Signing in to Google (`form
 
 ```sh
 cargo test
+python3 scripts/acknowledgements.py --check   # the list of licences fits the dependencies
 ```
+
+## Make a release
+
+A commit on `master` whose subject starts with a marker opens a release pull request with the new version and the changelog. Merging that pull request runs the tests, builds the packages, installs each one on a fresh machine and publishes the release. Never change the version by hand.
+
+```sh
+git commit --allow-empty -m "!feat : What this release brings"
+git push            # opens the release pull request; merge it to release
+```
+
+| Marker | From | To |
+| --- | --- | --- |
+| `!fix` | `1.4.2` | `1.4.3` |
+| `!feat` | `1.4.2` | `1.5.0` |
+| `!major` | `1.4.2` | `2.0.0` |
+| `!alpha`, `!beta` | `1.4.2` | `1.4.3-alpha.1`, `1.4.3-beta.1` |
+| `!stable` | `1.4.3-beta.2` | `1.4.3` |
+| `!patch` | `1.4.2` | `1.4.2`, built again without a pull request |
+
+`!fix(linux)` or `!fix(windows)` builds for one system only. If a release fails, nothing is published: run the workflow **Release** by hand with the mode `release` to try again.
 
 ## Licence
 
-Forma is released under the [Apache License 2.0](LICENSE). Android is a trademark of Google LLC. Forma is not
-affiliated with Google.
+Forma is released under the [Apache License 2.0](LICENSE). You may use, change and share it, also commercially, as long as you keep the licence and its notices.
+
+**Open source inside Forma.** The program contains about 300 open source works, mostly under the MIT License and the Apache License 2.0. **About > Acknowledgements** lists each one with its licence, its source and the full text; the same list is in [`assets/acknowledgements.json`](assets/acknowledgements.json). After a change of the dependencies `python3 scripts/acknowledgements.py` writes it again.
+
+| Built with | Licence |
+| --- | --- |
+| [egui and eframe](https://github.com/emilk/egui), the interface | MIT or Apache-2.0 |
+| [wgpu](https://github.com/gfx-rs/wgpu), the graphics | MIT or Apache-2.0 |
+| [tokio](https://github.com/tokio-rs/tokio), [tonic](https://github.com/hyperium/tonic) and [prost](https://github.com/tokio-rs/prost), the connection to the engine | MIT, Apache-2.0 |
+| [rmcp](https://github.com/modelcontextprotocol/rust-sdk), the MCP server | Apache-2.0 |
+| [ureq](https://github.com/algesten/ureq) and [rustls](https://github.com/rustls/rustls), the downloads | MIT or Apache-2.0 |
+| [AppImage runtime](https://github.com/AppImage/type2-runtime) with libfuse, in the AppImage | MIT, LGPL-2.1 |
+
+**Not part of Forma.** Google's emulator engine, the Android images, the platform tools and the Android CLI are Google's work under Google's own [terms](https://developer.android.com/studio/terms). Forma never passes them on. It downloads them from Google to your computer after you accept those terms.
+
+Android is a trademark of Google LLC. Forma is not affiliated with Google.
+
+## Developer
+
+Designed and built by [aiyu-ayaan](https://github.com/aiyu-ayaan) · [aiyu.co.in](https://aiyu.co.in)
