@@ -574,10 +574,17 @@ impl App {
                             ui.label(RichText::new(problem).color(RED).small());
                         }
                     });
+                    let copies: Vec<Running> = engine::copies(&disk.running, &d.name).cloned().collect();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(word) = busy {
                             ui.label(quiet(word));
                             ui.spinner();
+                        } else if !copies.is_empty() {
+                            let count = copies.len();
+                            if ui.button("Stop").on_hover_text("Everything on the copies is lost").clicked() {
+                                self.background(move |_| copies.iter().try_for_each(engine::stop));
+                            }
+                            ui.label(RichText::new(format!("Throwaway copies running: {count}")).color(MINT));
                         } else if let Some(r) = runs {
                             if !opened && ui.add(primary("Open")).clicked() {
                                 self.open(&d.name, false);

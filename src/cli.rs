@@ -33,6 +33,9 @@ Options for the start:
   --quick-boot            continue from the saved state and save it at the stop, whatever the settings say
   --cold-boot             boot Android fresh this time; the state is still saved at the stop
   --no-snapshot           boot fresh and do not save the state
+  --copy                  start a throwaway copy: it begins at the saved state, changes nothing on the device and
+                          is gone at the stop. Several copies can run at once, but not beside the device itself
+  --from SNAPSHOT         with --copy: begin at this snapshot. Copies that run together need the same one
   --wipe-data             delete all apps and files of the device first; asks before
 
 Options for screenshot and record (a NAME chooses the device if several run):
@@ -101,6 +104,7 @@ struct Start {
     no_snapshot: bool,
     quick: bool,
     wipe: bool,
+    copy: bool,
     engine: Vec<String>,
 }
 
@@ -133,6 +137,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         Some(word) if !word.starts_with(['-', '@']) => bail!("Unknown command {word}. See `forma -help`"),
         _ => {}
     }
+    let mut from = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-help" | "-h" => return Ok(Command::Help),
@@ -145,6 +150,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
             "-quick-boot" => start.quick = true,
             "-cold-boot" => start.engine.push("-no-snapshot-load".into()),
             "-wipe-data" => start.wipe = true,
+            "-copy" => start.copy = true,
+            "-from" => from = Some(args.next().context("--from needs the name of a snapshot")?),
             "-qemu" => {
                 start.engine.push(arg);
                 start.engine.extend(args.by_ref());
@@ -158,6 +165,15 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
             },
         }
     }
+    if start.copy && (start.wipe || start.no_snapshot || start.quick) {
+        bail!("A copy never changes the saved state or the data, so --copy stands without these options");
+    }
+    if let Some(name) = from {
+        if !start.copy {
+            bail!("--from is for --copy");
+        }
+        start.engine.extend(["-snapshot".into(), name]);
+    }
     if start.quick && (start.no_snapshot || start.engine.iter().any(|o| o == "-no-snapshot-load")) {
         bail!("Choose either --quick-boot or a fresh boot");
     }
@@ -167,7 +183,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     if start.wipe {
         bail!("Which device? -wipe-data needs `-avd NAME`");
     }
-    if asked || start.engine.is_empty() || start.no_window || start.no_snapshot || start.quick {
+    if asked || start.engine.is_empty() || start.no_window || start.no_snapshot || start.quick || start.copy {
         return Ok(Command::Start(start));
     }
     Ok(Command::Engine(start.engine))
@@ -203,7 +219,7 @@ pub fn run() -> Result<()> {
         Command::List => print(&Store::open()?.devices().iter().map(|d| format!("{}\n", d.name)).collect::<String>()),
         Command::Stop(name) => {
             let running = the_running(name)?;
-            eprintln!("Saving and stopping {}", running.name);
+            eprintln!("{} {}", if running.is_copy() { "Stopping" } else { "Saving and stopping" }, running.name);
             engine::stop(&running)
         }
         Command::Engine(args) => {
@@ -288,7 +304,14 @@ fn start(mut s: Start) -> Result<()> {
             .with_context(|| format!("There is no device yet. Create one with `{APP} app`"))?
             .name;
     }
-    store.device(&s.name)?;
+    // Kept until the end, so that no other copy takes the port.
+    let mut _port = None;
+    if s.copy {
+        engine::check_snapshot(&store, &s.name, &s.engine)?;
+        let (name, port) = engine::new_copy(&store, &s.name)?;
+        (s.name, _port) = (name, Some(port));
+    }
+    store.device(engine::split_copy(&s.name).0)?;
     if engine::find(&store, &s.name).is_ok() {
         if s.no_window {
             bail!("{} is already running", s.name);
@@ -520,6 +543,11 @@ mod tests {
         assert_eq!(read("start -port 5560").unwrap(), Command::Start(port), "the default device");
         let cold = Start { name: "one".into(), engine: vec!["-no-snapshot-load".into()], ..Default::default() };
         assert_eq!(read("start one --cold-boot").unwrap(), Command::Start(cold));
+        let copy = Start { name: "one".into(), copy: true, ..Default::default() };
+        assert_eq!(read("start one --copy").unwrap(), Command::Start(copy));
+        let from = Start { copy: true, engine: vec!["-snapshot".into(), "a".into()], ..Default::default() };
+        assert_eq!(read("--copy --from a").unwrap(), Command::Start(from));
+        assert!(read("start one --from a").is_err() && read("start one --copy --wipe-data").is_err());
         assert_eq!(read("--quick-boot").unwrap(), Command::Start(Start { quick: true, ..Default::default() }));
         assert!(read("--quick-boot --cold-boot").is_err());
         assert_eq!(read("scan").unwrap(), Command::Scan(None));

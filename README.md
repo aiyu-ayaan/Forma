@@ -32,6 +32,7 @@ images directly from Google and never redistributes them.
 - **One engine per device**, so a second start never damages the data
 - **Files and apps**: install an APK, copy files to and from a device, by button or by dropping them on the window
 - **Log view** with a filter, and **port forwarding** in both directions
+- **Throwaway copies**: start a device many times from one saved state, within seconds, without changing it
 - **Several devices at once**, for example to test an app on different versions of Android
 - **Move or wipe a device**, and a **Storage page** that shows what takes space and cleans up
 - **Drive check** before a start: a missing drive or a full one gives a clear message
@@ -207,6 +208,20 @@ Devices made by an earlier version get a modem and GPS at their next start, whic
 
 Different devices can run at the same time. Each one uses about 4 GB of memory. The same device never runs twice. The window with devices, downloads and settings exists once for each flavour: opening Forma again brings it to the front.
 
+## Throwaway copies
+
+Boot a device once, set it up and stop it. Then start as many copies as the memory allows:
+
+```sh
+forma start phone --copy                 # begins at the saved state of phone
+forma start phone --copy --headless      # a second one, for a script or an AI agent
+forma start phone --copy --from clean    # begins at the snapshot "clean"
+```
+
+A copy is called after its device and its port, for example `phone~5556`. That name works in every other command, such as `forma stop phone~5556`. Everything a copy changes is gone when it stops, and the device stays as it was. While copies run, the device itself cannot start, move or be wiped. Copies of one device that run together must begin at the same point. A copy cannot record videos. Its changes are in the folder for temporary files, which on many systems is in memory.
+
+AI agents get a copy with `copy` in `start_device`.
+
 ## Move, wipe and delete a device
 
 On the page Devices, **More** has three entries for a stopped device:
@@ -258,6 +273,7 @@ If the client does not find `forma`, use the full path that Settings shows.
 | Parameter | Values |
 | --- | --- |
 | `mode` | `headless` (default), or `window` so that you can watch. `window` also opens a window for a headless device |
+| `copy` | `true` starts a throwaway copy; `snapshot` chooses where it begins |
 | `fresh_boot` | `true` boots Android from the beginning instead of the saved state |
 | `save_state` | `false` saves nothing when the device stops |
 | `layout` | `phone`, `foldable`, `tablet` or `desktop` |

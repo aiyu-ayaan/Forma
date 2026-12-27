@@ -31,6 +31,8 @@ The computer stays silent unless the user chose otherwise in the settings.
 runs headless. It needs a desktop session.
 - fresh_boot true: Android boots from the beginning. Otherwise it continues from the saved state within seconds.
 - save_state false: nothing is saved at the stop, so the next start boots from the beginning. Apps and files stay.
+- copy true: a throwaway copy, for tests that must start clean or run side by side. Its name, like phone~5556, is \
+in the answer. Nothing it does reaches the device. Prefer it whenever the result need not be kept.
 - layout phone, foldable, tablet or desktop: the screen size and density. set_layout changes it while the device runs, \
 so one device tests all of them.
 - wait_for_boot true: returns when Android is ready for apps.
@@ -54,6 +56,12 @@ fn layout_number(name: &str) -> Result<usize> {
 
 fn start(p: &StartDevice) -> Result<Running> {
     let mut store = Store::open()?;
+    if p.copy {
+        return start_copy(&store, p);
+    }
+    if p.snapshot.is_some() {
+        bail!("snapshot is for copy. On a running device use the tool snapshot with action load");
+    }
     let runs = engine::find(&store, &p.device);
     if runs.is_ok() && (p.fresh_boot || p.save_state.is_some()) {
         bail!("{} already runs. fresh_boot and save_state count only at the start, so stop it first", p.device);
@@ -71,12 +79,25 @@ fn start(p: &StartDevice) -> Result<Running> {
     }
     // The device starts here, with its options, and the window then connects to it.
     let running = engine::start(&store, &p.device, false, &options)?;
-    let mut child = window::spawn(&p.device, false)?;
-    std::thread::sleep(Duration::from_secs(1));
-    if child.try_wait()?.is_some() {
-        window::outcome(child.wait_with_output()?)?;
-    } else {
-        std::thread::spawn(move || child.wait_with_output());
+    window::show(&running)?;
+    Ok(running)
+}
+
+fn start_copy(store: &Store, p: &StartDevice) -> Result<Running> {
+    if p.save_state == Some(true) {
+        bail!("A copy never saves its state");
+    }
+    let window = matches!(p.mode, Mode::Window);
+    if window && !engine::has_screen() {
+        bail!("There is no desktop session for a window. Use mode headless");
+    }
+    let mut options: Vec<String> = p.fresh_boot.then(|| "-no-snapshot-load".into()).into_iter().collect();
+    options.extend(p.snapshot.iter().flat_map(|name| ["-snapshot".into(), name.clone()]));
+    engine::check_snapshot(store, &p.device, &options)?;
+    let (name, _port) = engine::new_copy(store, &p.device)?;
+    let running = engine::start(store, &name, !window, &options)?;
+    if window {
+        window::show(&running)?;
     }
     Ok(running)
 }
@@ -135,6 +156,14 @@ struct StartDevice {
     fresh_boot: bool,
     /// Whether stopping saves the state, so that the next start is fast. The user's setting when left out.
     save_state: Option<bool>,
+    /// Start a throwaway copy instead. It begins at the saved state of the device within seconds, changes nothing on
+    /// it and is gone at the stop. The answer has the name of the copy; use that name in all other tools. Several
+    /// copies can run at once, but not while the device itself runs.
+    #[serde(default)]
+    copy: bool,
+    /// With copy: begin at this snapshot instead of the last saved state. Copies that run together need the
+    /// same one.
+    snapshot: Option<String>,
     /// phone, foldable, tablet or desktop. A device starts as phone. Implies wait_for_boot.
     layout: Option<String>,
     /// Return only when Android has booted and apps can be installed. A first boot takes a minute or more.
@@ -383,6 +412,10 @@ impl Server {
                         }
                     }
                     list.push(entry);
+                }
+                for r in running.iter().filter(|r| r.is_copy()) {
+                    let device = engine::split_copy(&r.name).0;
+                    list.push(json!({"device": r.name, "copy_of": device, "running": true, "adb_serial": r.serial}));
                 }
                 Ok(json!(list))
             }

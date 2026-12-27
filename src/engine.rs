@@ -53,7 +53,37 @@ pub struct Running {
     token: String,
     /// Folder of the device.
     pub dir: PathBuf,
+    /// The snapshot it started from.
+    begin: String,
 }
+
+/// Between a device and the port of a throwaway copy of it, as in `phone~5556`. No name of a device contains it.
+const COPY: char = '~';
+
+/// The device behind a name, and the port if the name means a copy.
+pub fn split_copy(name: &str) -> (&str, Option<u16>) {
+    match name.split_once(COPY) {
+        Some((device, port)) => (device, Some(port.parse().unwrap_or(0))),
+        None => (name, None),
+    }
+}
+
+/// Chooses the name of a new copy. Its port stays reserved as long as the file lives, so keep it until the start.
+pub fn new_copy(store: &Store, device: &str) -> Result<(String, File)> {
+    store.device(device)?;
+    // Google's ports for emulators. adb uses the odd one after each.
+    for port in (5556..=5682u16).step_by(2) {
+        let lock = File::create(store.avd_home().join(format!("port-{port}.lock")))?;
+        let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
+        if lock.try_lock().is_ok() && [port, port + 1, port + GRPC].into_iter().all(free) {
+            return Ok((format!("{device}{COPY}{port}"), lock));
+        }
+    }
+    bail!("Too many devices are running")
+}
+
+/// Distance from the port of a device to its control port, where Forma chooses both.
+const GRPC: u16 = 3000;
 
 impl Running {
     /// A crashed engine leaves its file behind, so the process counts too.
@@ -88,12 +118,20 @@ const VIDEO: &str = "forma-recording.webm";
 const NOTE: &str = "forma-recording.txt";
 
 impl Running {
+    pub fn is_copy(&self) -> bool {
+        self.name.contains(COPY)
+    }
+
     pub fn recording(&self) -> bool {
-        self.dir.join(NOTE).exists()
+        // The note is in the folder of the device, which a copy only borrows.
+        !self.is_copy() && self.dir.join(NOTE).exists()
     }
 
     /// Records the screen with its sound as WebM until `finish_recording`, or until the device stops.
     pub fn record(&self, to: &Path) -> Result<()> {
+        if self.is_copy() {
+            bail!("A throwaway copy cannot record. Take screenshots, or start the device itself");
+        }
         if self.recording() {
             bail!("{} is already recording", self.name);
         }
@@ -169,11 +207,25 @@ pub fn load_snapshot(r: &Running, name: &str) -> Result<()> {
 impl Running {
     /// The named snapshots of the user, without the one of the quick boot.
     pub fn snapshots(&self) -> Vec<String> {
-        let found = fs::read_dir(self.dir.join("snapshots")).into_iter().flatten().flatten();
-        let mut names: Vec<String> = found.filter_map(|e| e.file_name().into_string().ok()).collect();
-        names.retain(|n| valid_name(n) && n != QUICK);
-        names.sort();
-        names
+        snapshots(&self.dir)
+    }
+}
+
+pub fn snapshots(device: &Path) -> Vec<String> {
+    let found = fs::read_dir(device.join("snapshots")).into_iter().flatten().flatten();
+    let mut names: Vec<String> = found.filter_map(|e| e.file_name().into_string().ok()).collect();
+    names.retain(|n| valid_name(n) && n != QUICK);
+    names.sort();
+    names
+}
+
+/// The engine boots fresh when a snapshot is missing, so a wrong name would go unnoticed.
+pub fn check_snapshot(store: &Store, device: &str, options: &[String]) -> Result<()> {
+    let name = options.iter().position(|o| o == "-snapshot").and_then(|at| options.get(at + 1));
+    let known = snapshots(&store.device(device)?.dir);
+    match name.filter(|n| !known.contains(n)) {
+        Some(n) => bail!("{device} has no snapshot {n}. There are: {}", known.join(", ")),
+        None => Ok(()),
     }
 }
 
@@ -198,7 +250,10 @@ fn announce_dir() -> Option<PathBuf> {
     }
 }
 
-/// Running devices that belong to this Forma setup.
+/// The engine then writes all changes into temporary files, so several can run from one device.
+const READ_ONLY: &str = "-read-only";
+
+/// Running devices that belong to this Forma setup, and their copies.
 pub fn running(devices: &[Device]) -> Vec<Running> {
     let files = announce_dir().and_then(|d| fs::read_dir(d).ok());
     files
@@ -211,21 +266,114 @@ pub fn running(devices: &[Device]) -> Vec<Running> {
             let name = ini.get("avd.id").or(ini.get("avd.name"))?;
             let ours = |d: &&Device| &d.name == name && ini.get("avd.dir").is_some_and(|p| d.dir == Path::new(p));
             let device = devices.iter().find(ours)?;
+            let port = ini.get("port.serial")?;
+            let words: Vec<String> =
+                ini.get("cmdline")?.split_whitespace().map(|w| w.trim_matches('"').to_string()).collect();
+            let copy = words.iter().any(|w| w == READ_ONLY);
             Some(Running {
-                name: name.clone(),
-                serial: format!("emulator-{}", ini.get("port.serial")?),
+                name: if copy { format!("{name}{COPY}{port}") } else { name.clone() },
+                serial: format!("emulator-{port}"),
                 pid,
                 grpc_port: ini.get("grpc.port")?.parse().ok()?,
                 token: ini.get("grpc.token")?.clone(),
                 dir: device.dir.clone(),
+                begin: begin(&words).into(),
             })
         })
         .filter(Running::alive)
         .collect()
 }
 
+/// The snapshot that these options start from; empty for a fresh boot.
+fn begin(options: &[String]) -> &str {
+    if options.iter().any(|o| o == "-no-snapshot-load" || o == "-no-snapshot") {
+        return "";
+    }
+    options.iter().position(|o| o == "-snapshot").and_then(|at| options.get(at + 1)).map_or(QUICK, String::as_str)
+}
+
+pub fn copies<'a>(running: &'a [Running], device: &'a str) -> impl Iterator<Item = &'a Running> {
+    running.iter().filter(move |r| r.is_copy() && split_copy(&r.name).0 == device)
+}
+
+/// A copy reads the files of its device all the time, so nothing else may change them.
+fn check_copies(store: &Store, device: &str) -> Result<()> {
+    match copies(&running(&store.devices()), device).count() {
+        0 => Ok(()),
+        n => bail!("{n} throwaway copies of {device} are running. Stop them first"),
+    }
+}
+
+/// Name inside the disk images for the state of the device before the first copy, and the note that it is there.
+const KEPT: &str = "forma-kept";
+
+fn disk_images(
+    sdk: &Path,
+    device: &Path,
+    work: impl Fn(&dyn Fn(&[&str]) -> Result<String>) -> Result<()>,
+) -> Result<()> {
+    let tool = sdk.join("emulator").join(if cfg!(windows) { "qemu-img.exe" } else { "qemu-img" });
+    for file in
+        fs::read_dir(device)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "qcow2"))
+    {
+        work(&|args| {
+            let out = quiet(Command::new(&tool).arg("snapshot").args(args).arg(&file)).output()?;
+            if !out.status.success() {
+                bail!("{}: {}", file.display(), String::from_utf8_lossy(&out.stderr).trim());
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        })?;
+    }
+    Ok(())
+}
+
+fn has_kept(list: &str) -> bool {
+    list.lines().any(|l| l.split_whitespace().nth(1) == Some(KEPT))
+}
+
+/// Even a read-only engine sets the disks of the device back to the snapshot it loads. Their real state is kept
+/// before that, or a cold boot of the device would later miss everything written since the snapshot.
+fn keep_disks(store: &Store, device: &Device) -> Result<()> {
+    let note = device.dir.join(KEPT);
+    disk_images(&store.sdk_dir(), &device.dir, |image| {
+        if has_kept(&image(&["-l"])?) {
+            image(&["-d", KEPT])?;
+        }
+        image(&["-c", KEPT]).map(drop)
+    })
+    .context("The state of the device could not be kept")?;
+    Ok(fs::write(note, "")?)
+}
+
+/// Undoes what copies did to the disks. Only while neither the device nor a copy runs.
+fn restore_disks(store: &Store, device: &Device) -> Result<()> {
+    let note = device.dir.join(KEPT);
+    if !note.exists() {
+        return Ok(());
+    }
+    disk_images(&store.sdk_dir(), &device.dir, |image| {
+        if has_kept(&image(&["-l"])?) {
+            image(&["-a", KEPT])?;
+            image(&["-d", KEPT])?;
+        }
+        Ok(())
+    })
+    .context("The state from before the copies could not be restored")?;
+    Ok(fs::remove_file(note)?)
+}
+
+/// Waits until a copy has read its snapshot. Two engines that do this on the same disks at once can crash.
+fn wait_for_load(log: &Path) {
+    let began = Instant::now();
+    let done =
+        |l: String| ["loaded snapshot", "Failed to load snapshot", "Boot completed"].iter().any(|w| l.contains(w));
+    while !fs::read_to_string(log).is_ok_and(done) && began.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 pub fn find(store: &Store, name: &str) -> Result<Running> {
-    store.device(name)?;
+    store.device(split_copy(name).0)?;
     running(&store.devices()).into_iter().find(|r| r.name == name).with_context(|| format!("{name} is not running"))
 }
 
@@ -251,6 +399,7 @@ pub fn hold(store: &Store, name: &str) -> Result<File> {
     if lock.try_lock().is_err() || find(store, name).is_ok() {
         bail!("{name} is in use. Stop it first");
     }
+    check_copies(store, name)?;
     Ok(lock)
 }
 
@@ -282,18 +431,40 @@ fn own_port(options: &[String]) -> Option<u32> {
 }
 
 /// Starts a device and waits until the engine answers. Android itself still boots after that.
-/// `options` go to the engine as they are.
+/// `options` go to the engine as they are. A name from `new_copy` starts a throwaway copy.
 pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> Result<Running> {
-    store.device(name)?;
+    let (base, copy) = split_copy(name);
+    store.device(base)?;
     // One engine per device: a second start waits here and then finds the device running.
-    let lock = File::create(start_lock(store, name))?;
+    let lock = File::create(start_lock(store, base))?;
     lock.lock().context("Cannot lock the device")?;
     if let Ok(r) = find(store, name) {
         return Ok(r);
     }
+    if copy.is_none() {
+        check_copies(store, name)?;
+    } else if find(store, base).is_ok() {
+        bail!("{base} itself is running. Stop it first, then start copies of it");
+    }
     // Read after the lock, because the device may have moved before it.
-    let device = store.device(name)?;
+    let device = store.device(base)?;
     store.check_start(&device)?;
+    let begin = begin(options);
+    let others = running(&store.devices());
+    match copies(&others, base).next() {
+        // The engine crashes when it has to set the disks to another snapshot below a running copy.
+        Some(other) if other.begin != begin => {
+            let place = if other.begin.is_empty() { "a fresh boot" } else { &other.begin };
+            bail!("Copies that run together must begin at the same point. {} began at {place}", other.name);
+        }
+        Some(_) => {}
+        None => {
+            restore_disks(store, &device)?;
+            if copy.is_some() {
+                keep_disks(store, &device)?;
+            }
+        }
+    }
     store.add_modem(&device)?;
     let mut command = command(store)?;
     // The engine refuses a folder without these two.
@@ -302,7 +473,8 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
     }
     // After a crash a recording can be left over.
     let _ = deliver(&device.dir);
-    if !store.settings.save_state {
+    let save = copy.is_some() || store.settings.save_state;
+    if !save {
         store.forget_state(&device)?;
     }
     let log = store.log_file(name);
@@ -310,16 +482,19 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
     // Without its window code the engine cannot change the layout, so it is loaded but stays hidden.
     let window = if !has_screen() { "-no-window" } else { "-qt-hide-window" };
     command
-        .args(["-avd", name, window, "-grpc-use-token", "-no-metrics", "-no-boot-anim"])
+        .args(["-avd", base, window, "-grpc-use-token", "-no-metrics", "-no-boot-anim"])
         .args(["-crash-report-mode", "never"])
-        .args((!store.settings.save_state).then_some("-no-snapshot"))
+        .args((!save).then_some("-no-snapshot"))
         .args(options)
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
+    if let Some(port) = copy {
+        command.args([READ_ONLY, "-port", &port.to_string(), "-grpc", &(port + GRPC).to_string()]);
+    }
     // With an own port and nothing else the engine opens no control server, and Forma would wait forever.
     if let Some(port) = own_port(options) {
-        command.args(["-grpc", &(port + 3000).to_string()]);
+        command.args(["-grpc", &(port + u32::from(GRPC)).to_string()]);
     }
     if !store.settings.sound.plays(headless) {
         // Not `-no-audio`: that removes the sound card from Android, and the saved state would no longer fit.
@@ -332,6 +507,15 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
             bail!("The engine stopped ({status}). {}", last_error(&fs::read_to_string(&log).unwrap_or_default()));
         }
         if let Ok(r) = find(store, name) {
+            if copy.is_some() && device.dir.join("snapshots").join(begin).join("snapshot.pb").is_file() {
+                wait_for_load(&log);
+                if let Some(status) = child.try_wait()? {
+                    bail!(
+                        "The engine stopped ({status}). {}",
+                        last_error(&fs::read_to_string(&log).unwrap_or_default())
+                    );
+                }
+            }
             std::thread::spawn(move || child.wait());
             return Ok(r);
         }
@@ -545,6 +729,11 @@ impl Control {
 
     pub async fn shut_down(&mut self) -> Result<()> {
         let running = self.1.clone();
+        if running.is_copy() {
+            // Nothing of it is kept.
+            self.0.set_vm_state(api::VmRunState { state: api::vm_run_state::RunState::Shutdown as i32 }).await?;
+            return Ok(());
+        }
         // A failure must not keep the device on; the next start delivers the video.
         let _ = tokio::task::spawn_blocking(move || running.finish_recording()).await;
         // The engine always starts as a phone, so Android must not wake up in another layout, and it starts upright.
@@ -681,6 +870,26 @@ mod tests {
         let port = |line: &str| own_port(&line.split(' ').map(String::from).collect::<Vec<_>>());
         assert_eq!((port("-port 5570"), port("-verbose -ports 5580,5581")), (Some(5570), Some(5580)));
         assert_eq!((port("-port 5570 -grpc 9000"), port("-verbose"), port("-port")), (None, None, None));
+    }
+
+    #[test]
+    fn knows_where_a_start_begins() {
+        let of = |line: &str| begin(&line.split(' ').map(String::from).collect::<Vec<_>>()).to_string();
+        assert_eq!([of("-gpu host"), of("-snapshot clean"), of("-snapshot a -no-snapshot-load")], [QUICK, "clean", ""]);
+    }
+
+    #[test]
+    fn a_name_tells_a_copy_from_its_device() {
+        assert_eq!((split_copy("one"), split_copy("one~5556")), (("one", None), ("one", Some(5556))));
+        assert!(!valid_name("one~5556"), "no device can have the name of a copy");
+        let (store, root) = crate::store::tests::store("copies");
+        fs::create_dir_all(store.avd_home()).unwrap();
+        fs::write(store.avd_home().join("one.ini"), "path=/x\nforma.image=a").unwrap();
+        let (first, _kept) = new_copy(&store, "one").unwrap();
+        let (second, _) = new_copy(&store, "one").unwrap();
+        assert!(first != second && split_copy(&first).0 == "one", "a reserved port is not given twice");
+        assert!(new_copy(&store, "two").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

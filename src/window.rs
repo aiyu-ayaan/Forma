@@ -70,7 +70,8 @@ struct Window {
 
 /// Opens the window of a device and starts the device if it does not run yet.
 pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
-    store.device(name)?;
+    let (device, copy) = engine::split_copy(name);
+    store.device(device)?;
     let lock = File::create(lock_file(&store, name))?;
     match lock.try_lock() {
         Err(fs::TryLockError::WouldBlock) => bail!("The window of {name} is already open"),
@@ -90,7 +91,7 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let log = store.log_file(name);
-    let saves = store.settings.save_state;
+    let saves = copy.is_none() && store.settings.save_state;
     let usual = engine::last_save(&log).unwrap_or(Duration::from_secs(12)) + Duration::from_secs(4);
     let name = name.to_string();
     let stopped = Arc::<Mutex<Option<Running>>>::default();
@@ -150,6 +151,17 @@ pub fn spawn(name: &str, cold: bool) -> Result<Child> {
     command.args(["-avd", name]).args(cold.then_some("-cold-boot"));
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     Ok(engine::detach(&mut command).spawn()?)
+}
+
+/// Opens the window of a device that runs already, and reports it if that fails at once.
+pub fn show(running: &Running) -> Result<()> {
+    let mut child = spawn(&running.name, false)?;
+    std::thread::sleep(Duration::from_secs(1));
+    if child.try_wait()?.is_some() {
+        return outcome(child.wait_with_output()?);
+    }
+    std::thread::spawn(move || child.wait_with_output());
+    Ok(())
 }
 
 /// What such a process reports at its end.
