@@ -1,6 +1,27 @@
 ## v1.0.0 (2026-12-27)
 
-- !major : First release of Forma
+The first release of Forma: Android devices in their own compact window, for people, scripts and AI agents.
+
+### Install
+
+- **Linux:** `curl -fsSL https://raw.githubusercontent.com/aiyu-ayaan/Forma/master/scripts/install-linux.sh | sh`, or take the AppImage or the Debian package below. It needs glibc 2.35 or later and KVM.
+- **Windows:** `Forma-1.0.0-setup.exe`. It is not signed, so Windows may show a warning.
+
+### What it does
+
+- Downloads Android versions straight from Google and runs them as phone, foldable, tablet or desktop
+- Quick boot, screenshots, recordings, extended controls, files, ports and logs
+- An MCP server, throwaway copies and `forma.toml` for AI agents and tests
+- Sleep for devices that nobody uses, and updates inside the app
+
+### Known limits
+
+- No device has been started on a real Windows computer yet
+- Location, fingerprint and loading a snapshot in the Extended controls are not tested yet
+- A device window can crash while it closes with an NVIDIA graphics driver; the device itself is not affected
+
+### All changes
+
 - build: let the install script take a release list from a local server, for tests (#17)
 - docs: describe download, updates, releases and licences in the README (#17)
 - ci: release from a marker commit through a pull request, like Domus (#17)
