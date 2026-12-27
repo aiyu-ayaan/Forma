@@ -408,6 +408,8 @@ impl Spec {
         if !changes.is_empty() || !r.snapshots().iter().any(|s| s == READY) {
             // The engine always starts as a phone, so the snapshot must not hold another layout.
             engine::set_layout(r, 0)?;
+            tell("  waiting until Android has settled");
+            engine::settle(r)?;
             adb(r, &["shell", "sync"])?;
             engine::emu(r, &["avd", "snapshot", "save", READY])?;
         }

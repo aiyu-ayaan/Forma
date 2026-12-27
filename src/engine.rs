@@ -306,6 +306,44 @@ pub fn set_place(r: &Running, latitude: f64, longitude: f64, altitude: f64) -> R
     emu(r, &["geo", "fix", &longitude, &latitude, &altitude]).map(drop)
 }
 
+/// Processor time of Android since its boot: used, and used plus idle of one core. Read inside Android, so it is the
+/// same on every system.
+fn processor(r: &Running) -> Result<(f64, f64)> {
+    read_processor(&String::from_utf8_lossy(&adb(r, &["shell", "cat /proc/stat"])?))
+}
+
+fn read_processor(stat: &str) -> Result<(f64, f64)> {
+    let cores = stat.lines().filter(|l| l.starts_with("cpu") && !l.starts_with("cpu ")).count().max(1);
+    let line =
+        stat.lines().find_map(|l| l.strip_prefix("cpu ")).context("Android does not report its processor use")?;
+    // user nice system idle iowait irq softirq steal; the guest times after them are part of user already.
+    let times: Vec<f64> = line.split_whitespace().take(8).filter_map(|t| t.parse().ok()).collect();
+    if times.len() < 5 {
+        bail!("Android does not report its processor use");
+    }
+    let all: f64 = times.iter().sum();
+    Ok((all - times[3] - times[4], all / cores as f64))
+}
+
+/// Android at rest uses 0.1 to 0.3 cores, and 4 or more in the minute after a first boot. Measured with Android 17.
+const QUIET_CORES: f64 = 0.5;
+
+/// Waits until Android has finished the work after a boot. A snapshot from the middle of it can hold a disk that does
+/// not fit the memory, and every copy of it would repeat that work.
+pub fn settle(r: &Running) -> Result<()> {
+    let (began, mut last) = (Instant::now(), processor(r)?);
+    // shortcut: an app that never rests is saved as it is after 4 minutes, better if snapshots could be checked.
+    while began.elapsed() < Duration::from_secs(240) {
+        std::thread::sleep(Duration::from_secs(10));
+        let now = processor(r)?;
+        if (now.0 - last.0) / (now.1 - last.1).max(1.0) < QUIET_CORES {
+            break;
+        }
+        last = now;
+    }
+    Ok(())
+}
+
 /// Goes back to a snapshot and waits until adb reaches the device again, because its connection breaks.
 pub fn load_snapshot(r: &Running, name: &str) -> Result<()> {
     emu(r, &["avd", "snapshot", "load", name])?;
@@ -1049,6 +1087,14 @@ mod tests {
         let port = |line: &str| own_port(&line.split(' ').map(String::from).collect::<Vec<_>>());
         assert_eq!((port("-port 5570"), port("-verbose -ports 5580,5581")), (Some(5570), Some(5580)));
         assert_eq!((port("-port 5570 -grpc 9000"), port("-verbose"), port("-port")), (None, None, None));
+    }
+
+    #[test]
+    fn reads_the_processor_use() {
+        let stat =
+            "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 50 0 25 400 25 0 0 0 0 0\ncpu1 50 0 25 400 25 0 0 0 0 0\nintr 1";
+        assert_eq!(read_processor(stat).unwrap(), (150.0, 500.0));
+        assert!(read_processor("").is_err() && read_processor("cpu  1 2").is_err());
     }
 
     #[test]
