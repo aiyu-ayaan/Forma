@@ -22,6 +22,7 @@ The first release of Forma: Android devices in their own compact window, for peo
 
 ### All changes
 
+- fix: build for Windows on Windows, because the program built on Linux crashed at its start there (#17)
 - build: let the install script take a release list from a local server, for tests (#17)
 - docs: describe download, updates, releases and licences in the README (#17)
 - ci: release from a marker commit through a pull request, like Domus (#17)

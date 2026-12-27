@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
 OUT = ROOT / "assets/acknowledgements.json"
-TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]
+TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 TEXTS = re.compile(r"^(licen[cs]e|copying|notice|copyright|unlicense|ofl|ufl)([-_.].*)?$|(ofl|ufl|licen[cs]e)\.txt$", re.I)
 # Inside Forma or its packages, but not a Rust library of Cargo.lock.
 OTHERS = [

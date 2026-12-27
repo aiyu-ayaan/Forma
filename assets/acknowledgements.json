@@ -2398,7 +2398,7 @@
 ]
 },
 {
-"name": "windows_x86_64_gnu",
+"name": "windows_x86_64_msvc",
 "licence": "MIT OR Apache-2.0",
 "url": "https://github.com/microsoft/windows-rs",
 "texts": [

@@ -175,12 +175,14 @@ On Linux the first time the device list opens, Forma adds itself to the app menu
 
 ### Build the packages
 
-Both builds run on Linux and need Docker. The files land in `target/packages`.
+The files land in `target/packages`.
 
 ```sh
 packaging/build-linux.sh prod        # the Debian package and the AppImage; without a name also the dev flavour
 packaging/build-windows.sh           # the installer for Windows
 ```
+
+The first runs on Linux and needs Docker. The second runs on Windows in Git Bash and needs Rust with Microsoft's build tools and [NSIS](https://nsis.sourceforge.io).
 
 There are two flavours. They install side by side and use the same images, devices, saved states and folders. Quick boot, sound and the default device are settings of each flavour, so a change in one does not touch the other. A device runs in one of them at a time.
 

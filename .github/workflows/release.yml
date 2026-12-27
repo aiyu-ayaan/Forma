@@ -243,10 +243,19 @@ jobs:
     name: Windows installer
     needs: plan
     if: contains(fromJSON('["release","patch"]'), needs.plan.outputs.mode) && contains(needs.plan.outputs.targets, 'windows')
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: packaging/build-windows.sh
+      - run: choco install nsis -y --no-progress
+      - shell: bash
+        run: rustup update stable --no-self-update && packaging/build-windows.sh
+      - name: Install it and ask for its version
+        shell: pwsh
+        run: |
+          Start-Process (Get-ChildItem target/packages/*-setup.exe).FullName -ArgumentList '/S' -Wait
+          $out = & "$env:LOCALAPPDATA\Programs\Forma\forma.exe" --version
+          "exit $LASTEXITCODE"; $out
+          if ($out -notcontains 'Forma ${{ needs.plan.outputs.version }}') { throw 'The installed program does not report this version.' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -254,28 +263,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The installer is built on Linux, so a real Windows has to show that it works.
-  windows-install:
-    name: Install on Windows
-    needs: [plan, windows]
-    runs-on: windows-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows
-      - name: Install it and ask for its version
-        shell: pwsh
-        run: |
-          $setup = Get-ChildItem *-setup.exe
-          Start-Process $setup.FullName -ArgumentList '/S' -Wait
-          $out = & "$env:LOCALAPPDATA\Programs\Forma\forma.exe" --version
-          $out
-          if ($out -notcontains 'Forma ${{ needs.plan.outputs.version }}') { throw 'The installed program does not report this version.' }
-
   # Last, once everything exists.
   publish:
     name: Publish v${{ needs.plan.outputs.version }}
-    needs: [plan, test, linux, windows, windows-install]
+    needs: [plan, test, linux, windows]
     # Skipped builds (a scoped marker) are fine; a failed one is not.
     if: >-
       !cancelled() && contains(fromJSON('["release","patch"]'), needs.plan.outputs.mode)
