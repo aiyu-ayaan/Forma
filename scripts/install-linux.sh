@@ -84,7 +84,7 @@ else
   # Every AppImage URL as "<sort key> <version> <url>"; the newest is last after a sort. The key
   # orders by number, then alpha < beta < stable, then the pre-release number (plain `sort -V`
   # puts 0.0.1 before 0.0.1-alpha.1). A channel takes its own builds and every steadier one.
-  newest="$(printf '%s\n' "$releases" | grep -oE 'https://[^"]*/Forma-[0-9][^"/]*\.AppImage' | sort -u |
+  newest="$(printf '%s\n' "$releases" | grep -oE 'https?://[^"]*/Forma-[0-9][^"/]*\.AppImage' | sort -u |
     awk -v channel="$CHANNEL" -v want="$VERSION" '{
       v = $0; sub(/.*\/Forma-/, "", v); sub(/\.AppImage$/, "", v)
       if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta)\.[0-9]+)?$/) next
