@@ -209,14 +209,18 @@ fn fetch(package: &Package, part: &Path, control: &Control) -> Result<()> {
     }
 
     control.update(|p| p.phase = Phase::Checking);
-    let mut hash = Sha1::new();
-    std::io::copy(&mut File::open(part)?, &mut hash)?;
-    let found: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if found != package.sha1 {
+    if hash_file(part)? != package.sha1 {
         fs::remove_file(part)?;
         bail!("The checksum does not match Google's list. The file was removed, download it again");
     }
     Ok(())
+}
+
+/// SHA-1 of a file, as Google's list gives it.
+pub fn hash_file(file: &Path) -> Result<String> {
+    let mut hash = Sha1::new();
+    std::io::copy(&mut File::open(file).with_context(|| format!("Cannot read {}", file.display()))?, &mut hash)?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub fn human(bytes: u64) -> String {

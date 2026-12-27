@@ -32,6 +32,7 @@ images directly from Google and never redistributes them.
 - **One engine per device**, so a second start never damages the data
 - **Files and apps**: install an APK, copy files to and from a device, by button or by dropping them on the window
 - **Log view** with a filter, and **port forwarding** in both directions
+- **Devices as code**: `forma.toml` declares a device with its apps, permissions, files and settings, and `forma up` makes it so
 - **Throwaway copies**: start a device many times from one saved state, within seconds, without changing it
 - **Several devices at once**, for example to test an app on different versions of Android
 - **Move or wipe a device**, and a **Storage page** that shows what takes space and cleans up
@@ -152,6 +153,7 @@ forma stop               # save and stop the running device; add its name if sev
 forma screenshot         # save a picture of the screen in your Pictures folder
 forma record             # record a video with sound until Ctrl+C, in your Videos folder
 forma scan FOLDER        # add images and devices that are already in a folder
+forma up                 # create and set up the device of forma.toml
 forma app                # open the window with devices, downloads and settings
 forma --help
 ```
@@ -222,6 +224,46 @@ A copy is called after its device and its port, for example `phone~5556`. That n
 
 AI agents get a copy with `copy` in `start_device`.
 
+## Devices as code: forma.toml
+
+A file in your project says what the device has. Forma creates the device and brings it to that state, as Bicep or Terraform do for servers. Everyone in a team, the CI and an AI agent get the same device.
+
+```toml
+[device]
+name = "my-app"
+android = "37.2"
+layout = "phone"
+reverse_ports = [8080]        # localhost:8080 on the device is port 8080 of this computer
+
+[[app]]
+apk = "app/build/outputs/apk/debug/app-debug.apk"
+package = "com.example.app"
+permissions = ["CAMERA", "POST_NOTIFICATIONS"]
+locale = "de-DE"
+
+[[file]]
+from = "testdata/photo.jpg"
+to = "/sdcard/Download/photo.jpg"
+
+[settings.global]
+window_animation_scale = 0
+```
+
+```sh
+forma init                    # write a first forma.toml with every field explained
+forma plan                    # show what would change: + add, ~ change, - remove
+forma up                      # create, start and set up the device, then return
+forma up --copies 3 --headless   # three throwaway copies with everything installed
+forma down                    # stop the device and its copies
+```
+
+- `forma up` applies only what changed, for example a new build of the APK. A second run changes nothing. It also repairs what somebody removed by hand.
+- What you delete from the file is removed from the device, but only if `forma up` had put it there.
+- It never takes over a device that you created yourself, and it never deletes a device. For another Android version choose another name.
+- `--copies` prepares the device once and saves the snapshot `forma-up`. Later runs start copies from it directly. The device itself must be stopped.
+- A missing Android version is downloaded. On a computer without a desktop add `--accept-licence` to accept Google's licence.
+- `locale` is the language of that one app and needs Android 13. Images with the Play Store do not let anyone change the language of the whole system.
+
 ## Move, wipe and delete a device
 
 On the page Devices, **More** has three entries for a stopped device:
@@ -290,6 +332,14 @@ An agent works with an app by its elements, so it needs no picture and no coordi
 | `snapshot` | Saves the whole device under a name, and goes back to it |
 | `set_network` | Offline or online, speed and signal |
 | `set_location` | Tells the device where it is |
+
+An agent can also declare the whole device, see [Devices as code](#devices-as-code-formatoml):
+
+| Tool | What it does |
+| --- | --- |
+| `environment_format` | Explains `forma.toml` with an example |
+| `plan_environment` | Shows what would change, from a file or from text |
+| `apply_environment` | Makes it so. With `copies` it returns throwaway copies with everything installed, one for each test or agent |
 
 The other tools list and download images, create, list and stop devices, change the layout, install an APK, take a screenshot, tap, swipe, type and read logs.
 

@@ -1,8 +1,10 @@
 //! MCP server over stdin and stdout. It opens no network port, so only the program that started it can use it.
 
 use crate::catalog::{Catalog, dotted};
+use crate::cli::MOST_COPIES;
 use crate::download::{Jobs, Phase, human};
 use crate::engine::{self, Control, LAYOUTS, Running};
+use crate::spec::{self, Spec};
 use crate::store::{Store, valid_name};
 use crate::ui::{self, Wanted};
 use crate::window;
@@ -13,10 +15,10 @@ use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::json;
+use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::OnceCell;
-
-const BOOT_LIMIT: Duration = Duration::from_secs(240);
 
 const INSTRUCTIONS: &str = "\
 Forma downloads Android system images and runs them as devices on this computer.
@@ -37,6 +39,13 @@ in the answer. Nothing it does reaches the device. Prefer it whenever the result
 so one device tests all of them.
 - wait_for_boot true: returns when Android is ready for apps.
 
+Device as code: a file forma.toml declares a device with its apps, permissions, files and settings, like Bicep or \
+Terraform for a server. If the project of the user has one, use it instead of create_device: plan_environment shows \
+what would change, apply_environment makes it so, and a second call changes nothing. environment_format explains the \
+file; write one when a test needs apps or settings. The strongest use is apply_environment with copies: the device is \
+prepared once, and each copy then starts within seconds with everything installed. Give every test or agent its own \
+copy, work on it with tap_element and the other tools, stop it with stop_device and start new ones for the next run.
+
 Several devices can run at once. Each one uses about 4 GB of memory. After the start use adb with the returned \
 adb_serial, or the tools here. The same from a shell: \
 `forma list`, `forma start NAME --headless`, `forma stop NAME`; see `forma --help`.
@@ -49,10 +58,6 @@ Repeat a test from the same point: snapshot with action save, and later action l
 change what the app meets.
 
 Deleting a device always needs a click by the user in Forma. Stop only the devices that you started.";
-
-fn layout_number(name: &str) -> Result<usize> {
-    LAYOUTS.iter().position(|l| l.name.eq_ignore_ascii_case(name)).context("Use phone, foldable, tablet or desktop")
-}
 
 fn start(p: &StartDevice) -> Result<Running> {
     let mut store = Store::open()?;
@@ -296,6 +301,70 @@ struct SetLocation {
     altitude: f64,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Environment {
+    /// Full path of forma.toml or of its folder.
+    path: Option<String>,
+    /// The text of such a file, instead of path.
+    toml: Option<String>,
+    /// With toml: full path of the folder where its relative paths start.
+    folder: Option<String>,
+}
+
+impl Environment {
+    fn open(&self) -> Result<Spec> {
+        match (&self.path, &self.toml) {
+            (Some(path), None) if Path::new(path).is_absolute() => Spec::open(Path::new(path)),
+            (None, Some(toml)) => {
+                let folder = self.folder.as_deref().map(Path::new);
+                if folder.is_some_and(|f| !f.is_absolute()) {
+                    bail!("folder needs a full path");
+                }
+                // Without a folder only full paths work, because the folder of this server means nothing to the user.
+                Spec::read(toml, folder.unwrap_or(Path::new("/")))
+            }
+            _ => bail!("Give either path, as a full path, or toml"),
+        }
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Apply {
+    #[serde(flatten)]
+    environment: Environment,
+    /// Start this many throwaway copies of the finished device, 1 to 16, instead of the device itself. Each needs
+    /// about 4 GB of memory.
+    copies: Option<usize>,
+    /// headless (default) or window.
+    #[serde(default)]
+    mode: Mode,
+}
+
+fn apply(p: &Apply) -> Result<serde_json::Value> {
+    if p.copies.is_some_and(|n| !(1..=MOST_COPIES).contains(&n)) {
+        bail!("copies goes from 1 to {MOST_COPIES}");
+    }
+    let headless = matches!(p.mode, Mode::Headless);
+    if !headless && !engine::has_screen() {
+        bail!("There is no desktop session for a window. Use mode headless");
+    }
+    let (spec, store) = (p.environment.open()?, Store::open()?);
+    if store.installed_revision(&spec.image).is_none() {
+        // A download takes longer than most clients wait.
+        bail!(
+            "The image is not installed. Call download_image with {}, wait until it is installed, try again",
+            spec.image
+        );
+    }
+    let done = Mutex::new(Vec::new());
+    let started = spec.run(&store, p.copies, headless, &|line| done.lock().unwrap().push(line.to_string()));
+    let done = done.into_inner()?;
+    // What was applied before a failure stays, so the agent must know it.
+    let started = started.with_context(|| format!("Done before the error: {done:?}"))?;
+    let devices: Vec<_> = started.iter().map(|r| json!({"device": r.name, "adb_serial": r.serial})).collect();
+    Ok(json!({"changes": done, "devices": devices}))
+}
+
 fn text(result: Result<serde_json::Value>) -> Result<String, String> {
     result.map(|v| v.to_string()).map_err(|e| format!("{e:#}"))
 }
@@ -423,6 +492,35 @@ impl Server {
         )
     }
 
+    /// The format of forma.toml, as an example with every field explained. It declares a device with its Android
+    /// version, apps, permissions, files and settings.
+    #[tool(annotations(read_only_hint = true))]
+    async fn environment_format(&self) -> String {
+        spec::TEMPLATE.into()
+    }
+
+    /// Show what apply_environment would change: + adds, ~ changes, - removes. Changes nothing. An empty list means
+    /// that the device matches the file.
+    #[tool(annotations(read_only_hint = true))]
+    async fn plan_environment(&self, Parameters(p): Parameters<Environment>) -> Result<String, String> {
+        let plan = tokio::task::spawn_blocking(move || {
+            let spec = p.open()?;
+            let changes: Vec<_> = spec.plan(&Store::open()?)?.iter().map(ToString::to_string).collect();
+            Ok(json!({"device": spec.name, "changes": changes}))
+        });
+        text(plan.await.map_err(Into::into).flatten())
+    }
+
+    /// Make a device match a forma.toml: create it if needed, start it, install the apps, grant permissions, copy
+    /// files and change settings. Only what changed is applied. Returns when Android and all apps are ready, a first
+    /// time after a minute or more. With copies it returns that many throwaway copies, each with everything
+    /// installed; use their names in the other tools. Removes apps, files and settings that it added earlier and
+    /// that are no longer in the file.
+    #[tool]
+    async fn apply_environment(&self, Parameters(p): Parameters<Apply>) -> Result<String, String> {
+        text(tokio::task::spawn_blocking(move || apply(&p)).await.map_err(Into::into).flatten())
+    }
+
     /// Create a device from an installed image. It can switch between phone, foldable, tablet and desktop.
     #[tool]
     async fn create_device(&self, Parameters(p): Parameters<CreateDevice>) -> Result<String, String> {
@@ -436,24 +534,18 @@ impl Server {
     async fn start_device(&self, Parameters(p): Parameters<StartDevice>) -> Result<String, String> {
         text(
             async {
-                let layout = p.layout.as_deref().map(layout_number).transpose()?;
+                let layout = p.layout.as_deref().map(engine::layout_number).transpose()?;
                 let wait = p.wait_for_boot || layout.is_some();
                 let r = tokio::task::spawn_blocking(move || start(&p)).await??;
                 let open = window::is_open(&Store::open()?, &r.name);
                 let mut answer = json!({"started": r.name, "adb_serial": r.serial, "booted": false,
                     "mode": if open { "window" } else { "headless" }});
                 if wait {
-                    let mut c = Control::connect(&r).await?;
-                    let began = std::time::Instant::now();
-                    while !c.booted().await? {
-                        if began.elapsed() > BOOT_LIMIT {
-                            bail!("{} runs, but Android has not booted yet. Ask list_devices later", r.name);
-                        }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
+                    let device = r.clone();
+                    tokio::task::spawn_blocking(move || engine::wait_for_boot(&device)).await??;
                     answer["booted"] = json!(true);
                     if let Some(l) = layout {
-                        c.set_layout(l).await?;
+                        Control::connect(&r).await?.set_layout(l).await?;
                         answer["layout"] = json!(LAYOUTS[l].name);
                     }
                 }
@@ -480,7 +572,7 @@ impl Server {
     async fn set_layout(&self, Parameters(p): Parameters<SetLayout>) -> Result<String, String> {
         text(
             async {
-                let layout = layout_number(&p.layout)?;
+                let layout = engine::layout_number(&p.layout)?;
                 self.control(&p.device).await?.set_layout(layout).await?;
                 Ok(json!({"layout": LAYOUTS[layout].name}))
             }

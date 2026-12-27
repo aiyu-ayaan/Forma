@@ -6,6 +6,7 @@ mod download;
 mod engine;
 mod mcp;
 mod screen;
+mod spec;
 mod storage;
 mod store;
 mod tools;

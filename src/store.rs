@@ -11,6 +11,9 @@ use std::path::{Component, Path, PathBuf};
 /// Written into a package folder once it is complete; holds the revision.
 pub const MARKER: &str = "forma.revision";
 
+/// In the folder of a device that `forma up` made: what it put there.
+pub const UP_STATE: &str = "forma-up.json";
+
 /// When the sound of a device plays on this computer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -433,6 +436,11 @@ impl Store {
             if file == "config.ini" || file.to_string_lossy().starts_with("forma-recording") {
                 continue;
             }
+            if file == UP_STATE {
+                // Still a device of `forma up`, but with nothing on it.
+                fs::write(entry.path(), "{}")?;
+                continue;
+            }
             if entry.file_type()?.is_dir() {
                 fs::remove_dir_all(entry.path())?;
             } else {
@@ -613,7 +621,7 @@ pub fn read_ini(path: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<()> {
+pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let temp = path.with_extension("tmp");
     fs::write(&temp, text)?;
     fs::rename(&temp, path).with_context(|| format!("Cannot write {}", path.display()))

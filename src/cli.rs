@@ -1,6 +1,7 @@
 //! The command line. It takes the options of Google's `emulator`: Forma acts on a few and hands the rest to the engine.
 
 use crate::engine::{self, Control, Running};
+use crate::spec::{self, Spec};
 use crate::store::{Store, capture_file};
 use crate::{APP, TITLE, app, mcp, window};
 use anyhow::{Context, Result, bail};
@@ -21,6 +22,10 @@ Forma runs Android devices in their own window.
   forma screenshot        save a picture of the screen
   forma record            record a video with sound until Ctrl+C, at most 4 hours
   forma scan [FOLDER]     find images and devices that are already on a drive and add them
+  forma init              write a first forma.toml: a device as code, with its apps, files and settings
+  forma plan [FILE]       show what `up` would change
+  forma up [FILE]         create the device of forma.toml, start it and apply what changed; then return
+  forma down [FILE]       stop that device and its copies
   forma app               open the window with devices, downloads and settings
   forma mcp               let an AI client control Forma
 
@@ -37,6 +42,11 @@ Options for the start:
                           is gone at the stop. Several copies can run at once, but not beside the device itself
   --from SNAPSHOT         with --copy: begin at this snapshot. Copies that run together need the same one
   --wipe-data             delete all apps and files of the device first; asks before
+
+Options for up:
+  --headless              no window, for scripts, CI and AI agents
+  --copies N              start N throwaway copies of the finished device instead of the device
+  --accept-licence        accept Google's licence for the download, for computers without a desktop
 
 Options for screenshot and record (a NAME chooses the device if several run):
   -o FILE                 where to save it; otherwise in your Pictures or Videos folder
@@ -67,11 +77,44 @@ enum Command {
     /// Without a name: the only device that runs.
     Stop(Option<String>),
     Start(Start),
+    Init,
+    Plan(PathBuf),
+    Up(Up),
+    Down(PathBuf),
     Screenshot(Capture),
     Record(Capture),
     /// Only options for the engine and no device, for example `-accel-check`.
     Engine(Vec<String>),
 }
+
+#[derive(Debug, Default, PartialEq)]
+struct Up {
+    file: PathBuf,
+    headless: bool,
+    copies: Option<usize>,
+    accept: bool,
+}
+
+fn parse_up(mut args: impl Iterator<Item = String>) -> Result<Up> {
+    let mut up = Up { file: spec::FILE.into(), ..Default::default() };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-headless" | "-no-window" => up.headless = true,
+            "-window" => up.headless = false,
+            "-accept-licence" | "-accept-license" => up.accept = true,
+            "-copies" => {
+                let count = args.next().and_then(|n| n.parse().ok()).filter(|n| (1..=MOST_COPIES).contains(n));
+                up.copies = Some(count.with_context(|| format!("--copies needs a number from 1 to {MOST_COPIES}"))?);
+            }
+            _ if arg.starts_with('-') => bail!("Unknown option {arg}. See `{APP} --help`"),
+            _ => up.file = arg.into(),
+        }
+    }
+    Ok(up)
+}
+
+/// Each copy needs about 4 GB of memory.
+pub const MOST_COPIES: usize = 16;
 
 #[derive(Debug, Default, PartialEq)]
 struct Capture {
@@ -122,6 +165,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         Some("list") => return Ok(Command::List),
         Some("scan") => return Ok(Command::Scan(args.nth(1).map(PathBuf::from))),
         Some("stop") => return Ok(Command::Stop(args.nth(1))),
+        Some("init") => return Ok(Command::Init),
+        Some("plan") => return Ok(Command::Plan(parse_up(args.skip(1))?.file)),
+        Some("down") => return Ok(Command::Down(parse_up(args.skip(1))?.file)),
+        Some("up") => return Ok(Command::Up(parse_up(args.skip(1))?)),
         Some("screenshot") => {
             let c = parse_capture(args.skip(1))?;
             if c.seconds.is_some() {
@@ -225,6 +272,31 @@ pub fn run() -> Result<()> {
         Command::Engine(args) => {
             let status = engine::command(&Store::open()?)?.args(args).status()?;
             std::process::exit(status.code().unwrap_or(1))
+        }
+        Command::Init => {
+            // Never over a file that is there.
+            let mut file =
+                std::fs::File::create_new(spec::FILE).with_context(|| format!("Cannot create {}", spec::FILE))?;
+            file.write_all(spec::TEMPLATE.as_bytes())?;
+            print(&format!("Wrote {}. Edit it, then run `{APP} up`\n", spec::FILE))
+        }
+        Command::Plan(file) => {
+            let changes = Spec::open(&file)?.plan(&Store::open()?)?;
+            let lines: String = changes.iter().map(|c| format!("{c}\n")).collect();
+            print(if lines.is_empty() { "Nothing to change\n" } else { &lines })
+        }
+        Command::Up(up) => {
+            let spec = Spec::open(&up.file)?;
+            let mut store = Store::open()?;
+            // Progress goes to stderr, so that a script reads only the devices.
+            let tell = |line: &str| eprintln!("{line}");
+            spec::download(&mut store, &spec.image, up.accept, &tell)?;
+            let started = spec.run(&store, up.copies, up.headless || !engine::has_screen(), &tell)?;
+            print(&started.iter().map(|r| format!("{} {}\n", r.name, r.serial)).collect::<String>())
+        }
+        Command::Down(file) => {
+            let stopped = Spec::open(&file)?.down(&Store::open()?)?;
+            print(&stopped.iter().map(|name| format!("Stopped {name}\n")).collect::<String>())
         }
         Command::Start(s) => start(s),
         Command::Screenshot(c) => {
@@ -537,6 +609,9 @@ mod tests {
         assert_eq!(read("-list-avds").unwrap(), Command::List);
         assert_eq!(read("stop one").unwrap(), Command::Stop(Some("one".into())));
         assert_eq!(read("list").unwrap(), Command::List);
+        let up = Up { file: "a.toml".into(), headless: true, copies: Some(2), accept: false };
+        assert_eq!(read("up a.toml --copies 2 --headless").unwrap(), Command::Up(up));
+        assert_eq!(read("plan").unwrap(), Command::Plan(spec::FILE.into()));
         let capture = Capture { name: Some("one".into()), file: Some("a.webm".into()), seconds: Some(5) };
         assert_eq!(read("record one -o a.webm --time-limit 5").unwrap(), Command::Record(capture));
         let port = Start { engine: vec!["-port".into(), "5560".into()], ..Default::default() };
@@ -613,6 +688,8 @@ mod tests {
     fn refuses_what_it_cannot_run() {
         for bad in [
             "begin",
+            "up --copies 0",
+            "up --wipe-data",
             "record one two",
             "record --time-limit x",
             "screenshot -time-limit 5",

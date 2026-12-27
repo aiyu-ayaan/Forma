@@ -40,6 +40,7 @@ tonic = { version = "0.14", default-features = false, features = ["channel", "co
 tonic-prost = "0.14"
 ureq = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

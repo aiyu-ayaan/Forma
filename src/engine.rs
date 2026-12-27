@@ -43,6 +43,10 @@ pub const LAYOUTS: [Layout; 4] = [
     Layout { area: Some("1920x1080"), ..layout("Desktop", 2, 1920, 1200, 160) },
 ];
 
+pub fn layout_number(name: &str) -> Result<usize> {
+    LAYOUTS.iter().position(|l| l.name.eq_ignore_ascii_case(name)).context("Use phone, foldable, tablet or desktop")
+}
+
 /// A device that runs now, as the engine itself announces it to programs of the same user.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Running {
@@ -192,16 +196,25 @@ pub fn set_place(r: &Running, latitude: f64, longitude: f64, altitude: f64) -> R
 /// Goes back to a snapshot and waits until adb reaches the device again, because its connection breaks.
 pub fn load_snapshot(r: &Running, name: &str) -> Result<()> {
     emu(r, &["avd", "snapshot", "load", name])?;
+    // The break itself comes a moment after the answer.
+    std::thread::sleep(Duration::from_millis(500));
+    wait_for_adb(r)
+}
+
+/// Waits until Android answers adb and can install apps. On a first boot the connection breaks once more after the
+/// engine has reported the end of the boot, so one answer is not enough.
+fn wait_for_adb(r: &Running) -> Result<()> {
     let began = Instant::now();
-    loop {
-        // The break itself comes a moment after the answer.
-        std::thread::sleep(Duration::from_millis(500));
-        match adb(r, &["shell", "true"]) {
-            Err(e) if began.elapsed() > Duration::from_secs(30) => return Err(e),
-            Err(_) => {}
-            Ok(_) => return Ok(()),
+    let mut answers = 0;
+    while answers < 2 {
+        match adb(r, &["shell", "pm path android"]) {
+            Ok(_) => answers += 1,
+            Err(e) if began.elapsed() > Duration::from_secs(60) => return Err(e),
+            Err(_) => answers = 0,
         }
+        std::thread::sleep(Duration::from_millis(300));
     }
+    Ok(())
 }
 
 impl Running {
@@ -534,10 +547,35 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
     }
 }
 
+fn wait_on<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(work)
+}
+
+pub fn set_layout(r: &Running, layout: usize) -> Result<()> {
+    wait_on(async { Control::connect(r).await?.set_layout(layout).await })
+}
+
+/// Waits until Android can install apps.
+pub fn wait_for_boot(r: &Running) -> Result<()> {
+    wait_on(async {
+        let mut control = Control::connect(r).await?;
+        let began = Instant::now();
+        while !control.booted().await? {
+            if began.elapsed() > BOOT_LIMIT {
+                bail!("{} runs, but Android has not booted within {} seconds", r.name, BOOT_LIMIT.as_secs());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    })?;
+    wait_for_adb(r)
+}
+
+const BOOT_LIMIT: Duration = Duration::from_secs(240);
+
 /// Stops a device and waits until the engine is gone, because it saves the state before that.
 pub fn stop(r: &Running) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(async { Control::connect(r).await?.shut_down().await })?;
+    wait_on(async { Control::connect(r).await?.shut_down().await })?;
     let began = Instant::now();
     while r.alive() {
         if began.elapsed() > Duration::from_secs(90) {
