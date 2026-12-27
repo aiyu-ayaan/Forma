@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Builds the Debian packages in Ubuntu 24.04, so they also run on every later release.
-# Usage: packaging/build-deb.sh [prod|dev]   without an argument: both. The result is in target/packages.
+# Builds the Debian packages, and of the prod flavour also the AppImage. It happens in Ubuntu 22.04, because a program
+# runs only where the C library is at least as new as the one it was built with.
+# Usage: packaging/build-linux.sh [prod|dev]   without an argument: both. The result is in target/packages.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [[ ${1:-} != --inside ]]; then
     flavours=("${@:-prod dev}")
-    mkdir -p target/packages
+    mkdir -p target/packages target/package-cache
     docker build -q -t forma-build - < packaging/Dockerfile > /dev/null
     exec docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/target \
         -v "$PWD:/src:ro" -v "$PWD/target/packages:/out" -v "$PWD/target/package-cache:/cache" -w /src \
-        forma-build packaging/build-deb.sh --inside ${flavours[*]}
+        forma-build packaging/build-linux.sh --inside ${flavours[*]}
 fi
 
 shift
@@ -51,7 +52,7 @@ EOF
     engine="libpulse0, libdbus-1-3, libdrm2, libexpat1, libbsd0, libice6, libsm6, libnspr4, libnss3, libpng16-16t64 | libpng16-16, libuuid1, libx11-6, libxcb1, libxext6, libxi6, libxkbfile1, zlib1g"
     cat > "$root/DEBIAN/control" <<EOF
 Package: $app
-Version: $version
+Version: ${version/-/"~"}
 Architecture: amd64
 Maintainer: aiyu-ayaan <aiyu-ayaan@users.noreply.github.com>
 Section: devel
@@ -65,5 +66,19 @@ Description: Run Android devices in their own window ($flavour)
  each in a compact window or headless, from the app, the command line or MCP.
 EOF
     dpkg-deb --root-owner-group --build "$root" "/out/${app}_${version}_amd64.deb"
+
+    if [[ $flavour == prod ]]; then
+        rm -r "$root/DEBIAN"
+        ln -s usr/bin/$app "$root/AppRun"
+        cp "$root/usr/share/applications/$app.desktop" "$root/"
+        cp assets/logo/kit/icon-512.png "$root/$app.png"
+        ln -s $app.png "$root/.DirIcon"
+        # An AppImage is its runtime with the packed files behind it.
+        image="/out/Forma-$version.AppImage"
+        mksquashfs "$root" "$root.fs" -root-owned -noappend -comp zstd -quiet -no-progress
+        cat /opt/appimage-runtime "$root.fs" > "$image"
+        chmod 755 "$image"
+        rm "$root.fs"
+    fi
     rm -r "$root"
 done
