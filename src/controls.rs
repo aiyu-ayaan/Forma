@@ -6,7 +6,6 @@ use crate::store::valid_name;
 use crate::tools::{Files, Logs, Ports};
 use anyhow::Result;
 use eframe::egui::{self, Button, Frame, Id, RichText, Slider, TextEdit, Ui, ViewportBuilder, ViewportId};
-use std::fs;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -247,14 +246,7 @@ impl Controls {
         ui.add_space(8.0);
         ui.label("Speed of the network");
         ui.horizontal_wrapped(|ui| {
-            for (word, name) in [
-                ("full", "Full"),
-                ("lte", "LTE"),
-                ("hsdpa", "HSDPA"),
-                ("umts", "UMTS"),
-                ("edge", "EDGE"),
-                ("gsm", "GSM"),
-            ] {
+            for (word, name) in engine::SPEEDS {
                 if ui.radio_value(&mut self.speed, word, name).clicked() {
                     self.run(&["network", "speed", word]);
                 }
@@ -329,8 +321,8 @@ impl Controls {
             ui.add(Slider::new(value, -limit..=limit).max_decimals(6).text(name));
         }
         if ui.button("Set the place").clicked() {
-            let [latitude, longitude, altitude] = self.place.map(|v| v.to_string());
-            self.run(&["geo", "fix", &longitude, &latitude, &altitude]);
+            let [latitude, longitude, altitude] = self.place;
+            self.worker.run(move |r| engine::set_place(r, latitude, longitude, altitude).map(|()| String::new()));
         }
     }
 
@@ -340,21 +332,17 @@ impl Controls {
         ));
         ui.horizontal(|ui| {
             ui.add(TextEdit::singleline(&mut self.snapshot).hint_text("Name").desired_width(200.0));
-            let fits = valid_name(&self.snapshot) && self.snapshot != "default_boot";
+            let fits = valid_name(&self.snapshot) && self.snapshot != engine::QUICK;
             if ui.add_enabled(fits, Button::new("Save now")).clicked() {
                 self.run(&["avd", "snapshot", "save", &self.snapshot]);
             }
         });
-        let found = fs::read_dir(self.running.dir.join("snapshots")).into_iter().flatten().flatten();
-        let mut names: Vec<String> = found.filter_map(|e| e.file_name().into_string().ok()).collect();
-        // That one belongs to the quick boot.
-        names.retain(|n| valid_name(n) && n != "default_boot");
-        names.sort();
-        for name in names {
+        for name in self.running.snapshots() {
             ui.horizontal(|ui| {
                 ui.label(&name);
                 if ui.button("Load").clicked() {
-                    self.run(&["avd", "snapshot", "load", &name]);
+                    let name = name.clone();
+                    self.worker.run(move |r| engine::load_snapshot(r, &name).map(|()| "Done".into()));
                 }
                 let sure = self.doomed.as_ref() == Some(&name);
                 if ui.button(if sure { "Really delete" } else { "Delete" }).clicked() {

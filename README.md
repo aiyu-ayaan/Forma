@@ -263,6 +263,18 @@ If the client does not find `forma`, use the full path that Settings shows.
 | `layout` | `phone`, `foldable`, `tablet` or `desktop` |
 | `wait_for_boot` | `true` returns only when Android is ready for apps |
 
+An agent works with an app by its elements, so it needs no picture and no coordinates:
+
+| Tool | What it does |
+| --- | --- |
+| `read_screen` | Lists the elements on the screen with text, id, description and state |
+| `tap_element` | Waits for an element by text, id or description and taps it |
+| `wait_for_element` | Waits until an element appears, or until it is gone |
+| `read_crashes` | Stack traces of crashes and of apps that did not answer |
+| `snapshot` | Saves the whole device under a name, and goes back to it |
+| `set_network` | Offline or online, speed and signal |
+| `set_location` | Tells the device where it is |
+
 The other tools list and download images, create, list and stop devices, change the layout, install an APK, take a screenshot, tap, swipe, type and read logs.
 
 ## Tests

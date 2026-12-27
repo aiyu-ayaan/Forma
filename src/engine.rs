@@ -1,6 +1,6 @@
 //! Starts Google's emulator engine without its window and controls it over gRPC.
 
-use crate::store::{Device, Store, read_ini};
+use crate::store::{Device, Store, read_ini, valid_name};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -130,6 +130,50 @@ pub fn emu(r: &Running, args: &[&str]) -> Result<String> {
     match answer.lines().find_map(|l| l.strip_prefix("KO")) {
         Some(error) => bail!("The engine refused: {}", error.trim_start_matches(':').trim()),
         None => Ok(answer),
+    }
+}
+
+/// The snapshot of the quick boot.
+pub const QUICK: &str = "default_boot";
+
+/// What the console calls the speeds of the network, and their names.
+pub const SPEEDS: [(&str, &str); 6] =
+    [("full", "Full"), ("lte", "LTE"), ("hsdpa", "HSDPA"), ("umts", "UMTS"), ("edge", "EDGE"), ("gsm", "GSM")];
+
+/// Flight mode is the only switch that covers mobile data and Wi-Fi without root.
+pub fn set_online(r: &Running, online: bool) -> Result<()> {
+    adb(r, &["shell", "cmd", "connectivity", "airplane-mode", if online { "disable" } else { "enable" }]).map(drop)
+}
+
+pub fn set_place(r: &Running, latitude: f64, longitude: f64, altitude: f64) -> Result<()> {
+    // The console wants the longitude first.
+    let [longitude, latitude, altitude] = [longitude, latitude, altitude].map(|v| v.to_string());
+    emu(r, &["geo", "fix", &longitude, &latitude, &altitude]).map(drop)
+}
+
+/// Goes back to a snapshot and waits until adb reaches the device again, because its connection breaks.
+pub fn load_snapshot(r: &Running, name: &str) -> Result<()> {
+    emu(r, &["avd", "snapshot", "load", name])?;
+    let began = Instant::now();
+    loop {
+        // The break itself comes a moment after the answer.
+        std::thread::sleep(Duration::from_millis(500));
+        match adb(r, &["shell", "true"]) {
+            Err(e) if began.elapsed() > Duration::from_secs(30) => return Err(e),
+            Err(_) => {}
+            Ok(_) => return Ok(()),
+        }
+    }
+}
+
+impl Running {
+    /// The named snapshots of the user, without the one of the quick boot.
+    pub fn snapshots(&self) -> Vec<String> {
+        let found = fs::read_dir(self.dir.join("snapshots")).into_iter().flatten().flatten();
+        let mut names: Vec<String> = found.filter_map(|e| e.file_name().into_string().ok()).collect();
+        names.retain(|n| valid_name(n) && n != QUICK);
+        names.sort();
+        names
     }
 }
 

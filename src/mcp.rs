@@ -3,7 +3,8 @@
 use crate::catalog::{Catalog, dotted};
 use crate::download::{Jobs, Phase, human};
 use crate::engine::{self, Control, LAYOUTS, Running};
-use crate::store::Store;
+use crate::store::{Store, valid_name};
+use crate::ui::{self, Wanted};
 use crate::window;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -35,8 +36,15 @@ so one device tests all of them.
 - wait_for_boot true: returns when Android is ready for apps.
 
 Several devices can run at once. Each one uses about 4 GB of memory. After the start use adb with the returned \
-adb_serial, or the tools install_apk, screenshot, tap_swipe_type and read_logs. The same from a shell: \
+adb_serial, or the tools here. The same from a shell: \
 `forma list`, `forma start NAME --headless`, `forma stop NAME`; see `forma --help`.
+
+Work with an app: read_screen lists the elements with their text, id and state, without a picture. tap_element and \
+wait_for_element find one by text, id or description and wait for it, so no pause and no guessed coordinates are \
+needed. Use screenshot only to judge how something looks. After a failure read_crashes gives the stack trace.
+
+Repeat a test from the same point: snapshot with action save, and later action load. set_network and set_location \
+change what the app meets.
 
 Deleting a device always needs a click by the user in Forma. Stop only the devices that you started.";
 
@@ -170,6 +178,95 @@ struct ReadLogs {
     lines: Option<u32>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Find {
+    device: String,
+    /// Text on the element. An exact match wins, otherwise a part of the text in any case fits.
+    text: Option<String>,
+    /// Resource id, for example "com.example:id/send" or only "send".
+    id: Option<String>,
+    /// Description for screen readers, for icons without text.
+    description: Option<String>,
+    /// Seconds to wait for it, 10 when left out and at most 120.
+    timeout: Option<u64>,
+}
+
+impl Find {
+    fn split(self) -> (String, Wanted, Duration) {
+        let limit = Duration::from_secs(self.timeout.unwrap_or(10).min(120));
+        (self.device, Wanted { text: self.text, id: self.id, description: self.description }, limit)
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TapElement {
+    #[serde(flatten)]
+    find: Find,
+    /// Which one if several fit, counted from 0.
+    number: Option<usize>,
+    /// Touch it for almost a second.
+    #[serde(default)]
+    long: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct WaitElement {
+    #[serde(flatten)]
+    find: Find,
+    /// Wait until it is no longer there, for example a progress bar.
+    #[serde(default)]
+    gone: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum SnapshotAction {
+    /// Names of the snapshots.
+    List,
+    /// Keep everything on the device as it is now. An existing snapshot with this name is replaced.
+    Save,
+    /// Go back to a snapshot. Everything that changed on the device since then is lost.
+    Load,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Snapshot {
+    device: String,
+    action: SnapshotAction,
+    /// Letters, digits, dots, dashes and underscores. Needed for save and load.
+    name: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ReadCrashes {
+    device: String,
+    /// Only this app, for example "com.example.app".
+    package: Option<String>,
+    /// Newest reports to return, 5 when left out.
+    most: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SetNetwork {
+    device: String,
+    /// false turns on flight mode: no mobile data and no Wi-Fi.
+    online: Option<bool>,
+    /// Speed of mobile data: full, lte, hsdpa, umts, edge or gsm.
+    speed: Option<String>,
+    /// Strength of the mobile signal, 0 to 4.
+    signal: Option<u8>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SetLocation {
+    device: String,
+    latitude: f64,
+    longitude: f64,
+    /// Metres, 0 when left out.
+    #[serde(default)]
+    altitude: f64,
+}
+
 fn text(result: Result<serde_json::Value>) -> Result<String, String> {
     result.map(|v| v.to_string()).map_err(|e| format!("{e:#}"))
 }
@@ -183,13 +280,19 @@ impl Server {
         Control::connect(&engine::find(&Store::open()?, device)?).await
     }
 
-    async fn adb(&self, device: &str, args: Vec<String>) -> Result<String> {
+    /// Does slow work with a running device beside the server.
+    async fn with<T: Send + 'static>(
+        &self,
+        device: &str,
+        work: impl FnOnce(&Running) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let running = engine::find(&Store::open()?, device)?;
-        let out = tokio::task::spawn_blocking(move || {
-            engine::adb(&running, &args.iter().map(String::as_str).collect::<Vec<_>>())
-        })
-        .await??;
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        tokio::task::spawn_blocking(move || work(&running)).await?
+    }
+
+    async fn adb(&self, device: &str, args: Vec<String>) -> Result<String> {
+        let args = move |r: &Running| engine::adb(r, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        Ok(String::from_utf8_lossy(&self.with(device, args).await?).into_owned())
     }
 }
 
@@ -392,6 +495,99 @@ impl Server {
             }
             .await,
         )
+    }
+
+    /// List the elements on the screen: text, id, description, states and bounds [left, top, right, bottom]. Faster to
+    /// understand than a screenshot. Games and videos draw without elements; use screenshot there.
+    #[tool(annotations(read_only_hint = true))]
+    async fn read_screen(&self, Parameters(p): Parameters<Name>) -> Result<String, String> {
+        let elements = self.with(&p.device, ui::screen).await;
+        text(elements.map(|all| json!(all.iter().map(ui::Element::json).collect::<Vec<_>>())))
+    }
+
+    /// Wait for an element by text, id or description, then tap its middle. Works in every rotation and layout.
+    #[tool]
+    async fn tap_element(&self, Parameters(p): Parameters<TapElement>) -> Result<String, String> {
+        let (device, wanted, limit) = p.find.split();
+        let tapped = self.with(&device, move |r| ui::tap(r, &wanted, p.number, p.long, limit)).await;
+        text(tapped.map(|e| json!({"tapped": e.json()})))
+    }
+
+    /// Wait until an element is on the screen, or with gone until it has left. Fails with the texts on the screen.
+    #[tool(annotations(read_only_hint = true))]
+    async fn wait_for_element(&self, Parameters(p): Parameters<WaitElement>) -> Result<String, String> {
+        let (device, wanted, limit) = p.find.split();
+        let found = self.with(&device, move |r| ui::wait(r, &wanted, p.gone, limit)).await;
+        text(found.map(|all| match p.gone {
+            true => json!("gone"),
+            false => json!({"found": all.iter().map(ui::Element::json).collect::<Vec<_>>()}),
+        }))
+    }
+
+    /// Save the whole device under a name, go back to such a moment, or list them.
+    #[tool(annotations(destructive_hint = true))]
+    async fn snapshot(&self, Parameters(p): Parameters<Snapshot>) -> Result<String, String> {
+        let work = move |r: &Running| {
+            let known = r.snapshots();
+            if matches!(p.action, SnapshotAction::List) {
+                return Ok(json!(known));
+            }
+            let name = p.name.filter(|n| valid_name(n) && n != engine::QUICK).context("Give a valid name")?;
+            if matches!(p.action, SnapshotAction::Save) {
+                engine::emu(r, &["avd", "snapshot", "save", &name])?;
+                return Ok(json!({"saved": name}));
+            }
+            if !known.contains(&name) {
+                bail!("There is no snapshot {name}. There are: {}", known.join(", "));
+            }
+            engine::load_snapshot(r, &name)?;
+            Ok(json!({"loaded": name}))
+        };
+        text(self.with(&p.device, work).await)
+    }
+
+    /// Read why apps crashed or stopped answering, newest first, with the stack trace.
+    #[tool(annotations(read_only_hint = true))]
+    async fn read_crashes(&self, Parameters(p): Parameters<ReadCrashes>) -> Result<String, String> {
+        let work = move |r: &Running| ui::crashes(r, p.package.as_deref(), p.most.unwrap_or(5));
+        text(self.with(&p.device, work).await.map(|all| json!(all)))
+    }
+
+    /// Take the device offline or online, or change the speed and the signal of its mobile network.
+    #[tool]
+    async fn set_network(&self, Parameters(p): Parameters<SetNetwork>) -> Result<String, String> {
+        let work = move |r: &Running| {
+            if p.speed.as_ref().is_some_and(|s| !engine::SPEEDS.iter().any(|(word, _)| word == s)) {
+                bail!("Use full, lte, hsdpa, umts, edge or gsm as the speed");
+            }
+            if p.signal.is_some_and(|s| s > 4) {
+                bail!("The signal goes from 0 to 4");
+            }
+            if let Some(online) = p.online {
+                engine::set_online(r, online)?;
+            }
+            if let Some(speed) = &p.speed {
+                engine::emu(r, &["network", "speed", speed])?;
+            }
+            if let Some(signal) = p.signal {
+                engine::emu(r, &["gsm", "signal-profile", &signal.to_string()])?;
+            }
+            Ok(json!("done"))
+        };
+        text(self.with(&p.device, work).await)
+    }
+
+    /// Tell the device where it is.
+    #[tool]
+    async fn set_location(&self, Parameters(p): Parameters<SetLocation>) -> Result<String, String> {
+        let work = move |r: &Running| {
+            if !(-90.0..=90.0).contains(&p.latitude) || !(-180.0..=180.0).contains(&p.longitude) {
+                bail!("The latitude goes from -90 to 90 and the longitude from -180 to 180");
+            }
+            engine::set_place(r, p.latitude, p.longitude, p.altitude)?;
+            Ok(json!({"latitude": p.latitude, "longitude": p.longitude}))
+        };
+        text(self.with(&p.device, work).await)
     }
 
     /// Read the newest lines of logcat from a running device.
