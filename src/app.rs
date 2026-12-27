@@ -818,7 +818,7 @@ impl App {
 
         group(ui, "Devices");
         let mut store = self.store.lock().unwrap();
-        let ours = |s: &Settings| (s.save_state, s.sound, s.copies, s.max_copies);
+        let ours = |s: &Settings| (s.save_state, s.sound, s.copies, s.max_copies, s.sleep_after);
         let before = ours(&store.settings);
         row(ui, "Next start", "Your apps and files stay either way.", |ui, _| {
             let quick = &mut store.settings.save_state;
@@ -840,6 +840,19 @@ impl App {
                     Sound::Window => "You hear devices that have a window. Headless devices stay silent.",
                     Sound::Always => "You hear headless devices too.",
                     Sound::Never => "No device makes a sound here.",
+                })
+                .small(),
+            );
+        });
+        row(ui, "Sleep when not used", "Wakes when you click the device or an AI agent uses it.", |ui, _| {
+            let after = &mut store.settings.sleep_after;
+            choice(ui, after, &[(0, "Never"), (5, "5 min"), (15, "15 min"), (30, "30 min")]);
+            ui.label(
+                quiet(match after {
+                    0 => "A device keeps its memory until you stop it.",
+                    _ => {
+                        "Saves the state and frees memory, processor and graphics. adb loses the device until it wakes."
+                    }
                 })
                 .small(),
             );

@@ -177,6 +177,14 @@ The commands of Google's `emulator` work too: `forma -avd NAME`, `forma @NAME` a
 
 A device starts with a quick boot: it continues from the state saved at the last stop. `forma start NAME --cold-boot`, or Cold boot in the device list, boots Android fresh once. Settings turns quick boot off for good, and `--quick-boot` overrides that for one start. Each device runs only once at a time; a second start is refused, also from the other flavour.
 
+## Sleep when not used
+
+Off at first. In Settings under **Sleep when not used** choose 5, 15 or 30 minutes. A device that nobody uses then saves its state and stops, which frees its memory, processor and graphics. Its window stays, usually black, because Android turns its screen off by then. A click or a key continues where you were, and so does any MCP tool.
+
+Use means a click or a key in the window, an MCP tool, or work inside Android, so a test over adb or a video keeps the device awake. A sleeping device is gone for adb until it wakes. A throwaway copy only pauses, because it has no state to save: that frees the processor, not the memory.
+
+These stay awake: a device that records, one that runs without saving its state, and one from `forma start --headless`, because that command ends with its device.
+
 ## Close, minimize, keep running
 
 - **Close** in the toolbar saves and stops the device, like in the Android Emulator.

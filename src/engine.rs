@@ -3,6 +3,7 @@
 use crate::download::human;
 use crate::store::{Device, Store, read_ini, valid_name};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -61,6 +62,8 @@ pub struct Running {
     pub dir: PathBuf,
     /// The snapshot it started from.
     begin: String,
+    /// Whether a stop keeps what runs on it.
+    saves: bool,
 }
 
 /// Between a device and the port of a throwaway copy of it, as in `phone~5556`. No name of a device contains it.
@@ -163,17 +166,109 @@ pub fn reset(r: &Running) -> Result<()> {
     }
     let store = Store::open()?;
     wake(r)?;
-    let layout = wait_on(async { Control::connect(r).await?.layout().await })?;
-    let ports: Vec<Port> = Port::all(r)?.into_iter().filter(|p| p.back).collect();
+    let setup = Setup::read(r)?;
     stop(r)?;
     let r = &start(&store, &r.name, true, &["-snapshot".into(), r.begin.clone()])?;
-    wait_for_boot(r)?;
-    // The snapshot is always a phone without ports.
-    again(r, || {
-        set_layout(r, layout)?;
-        let open = Port::all(r)?;
-        ports.iter().filter(|p| !open.contains(p)).try_for_each(|p| p.open(r))
-    })
+    setup.apply(r)
+}
+
+/// What the engine forgets at each stop: it always starts as a phone without ports.
+#[derive(Default, Serialize, Deserialize)]
+struct Setup {
+    layout: usize,
+    /// Only those from the device to the computer. adb keeps no others for a device that is gone.
+    ports: Vec<(u16, u16)>,
+}
+
+impl Setup {
+    fn read(r: &Running) -> Result<Self> {
+        let layout = wait_on(async { Control::connect(r).await?.layout().await })?;
+        let ports = Port::all(r)?.iter().filter(|p| p.back).map(|p| (p.computer, p.device)).collect();
+        Ok(Self { layout, ports })
+    }
+
+    fn apply(&self, r: &Running) -> Result<()> {
+        wait_for_boot(r)?;
+        again(r, || {
+            set_layout(r, self.layout)?;
+            let open = Port::all(r)?;
+            let ports = self.ports.iter().map(|&(computer, device)| Port { back: true, computer, device });
+            ports.filter(|p| !open.contains(p)).try_for_each(|p| p.open(r))
+        })
+    }
+}
+
+/// Exists while a device sleeps, with its `Setup`.
+fn sleep_note(store: &Store, name: &str) -> PathBuf {
+    store.avd_home().join(format!("{name}.asleep"))
+}
+
+/// Whether Forma stopped the device because nobody used it.
+pub fn asleep(store: &Store, name: &str) -> bool {
+    sleep_note(store, name).exists()
+}
+
+/// Frees what a device takes until somebody needs it: saves its state and stops it. A copy has no state of its own
+/// to save, so it pauses and keeps its memory.
+pub fn sleep(store: &Store, r: &Running) -> Result<()> {
+    if r.is_copy() {
+        return pause(r);
+    }
+    let note = sleep_note(store, &r.name);
+    fs::write(&note, serde_json::to_string(&Setup::read(r)?)?)?;
+    let result = stop(r);
+    if result.is_err() {
+        let _ = fs::remove_file(note);
+    }
+    result
+}
+
+/// The running device; one that sleeps continues first.
+pub fn awake(store: &Store, name: &str, headless: bool) -> Result<Running> {
+    let Ok(note) = fs::read_to_string(sleep_note(store, name)) else {
+        let r = find(store, name)?;
+        wake(&r)?;
+        return Ok(r);
+    };
+    let r = start(store, name, headless, &[])?;
+    // A damaged note costs the layout, not the device.
+    serde_json::from_str::<Setup>(&note).unwrap_or_default().apply(&r)?;
+    Ok(r)
+}
+
+/// Finds out whether somebody uses a device. Work of Android counts too, so a test over adb keeps it awake.
+pub struct Idle {
+    used: Instant,
+    last: Option<(f64, f64)>,
+}
+
+impl Idle {
+    /// How often to ask. Shorter times would take single jobs of Android for use.
+    pub const EVERY: Duration = Duration::from_secs(60);
+
+    pub fn new() -> Self {
+        Self { used: Instant::now(), last: None }
+    }
+
+    /// True if the device can go to sleep. `touched` is the last time Forma itself passed something to it.
+    pub fn over(&mut self, r: &Running, touched: Instant, limit: Duration) -> bool {
+        // A device that would lose its state stays awake, and a paused copy rests already.
+        let rests = r.is_copy() && wait_on(async { Control::connect(r).await?.paused().await }).unwrap_or(true);
+        if !(r.saves || r.is_copy()) || rests || r.recording() {
+            *self = Self::new();
+            return false;
+        }
+        self.quiet(processor(r).ok());
+        self.used.max(touched).elapsed() >= limit
+    }
+
+    /// Without two answers from Android nothing is known, which counts as use.
+    fn quiet(&mut self, now: Option<(f64, f64)>) {
+        let last = std::mem::replace(&mut self.last, now);
+        if !last.zip(now).is_some_and(|(a, b)| b.1 > a.1 && (b.0 - a.0) / (b.1 - a.1) < QUIET_CORES) {
+            self.used = Instant::now();
+        }
+    }
 }
 
 /// adb can lose the device once more, some seconds after a snapshot was loaded. `work` must bear a repetition.
@@ -442,6 +537,7 @@ pub fn running(devices: &[Device]) -> Vec<Running> {
                 token: ini.get("grpc.token")?.clone(),
                 dir: device.dir.clone(),
                 begin: begin(&words).into(),
+                saves: !copy && !words.iter().any(|w| w == "-no-snapshot" || w == "-no-snapshot-save"),
             })
         })
         .filter(Running::alive)
@@ -603,8 +699,12 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
     let lock = File::create(start_lock(store, base))?;
     lock.lock().context("Cannot lock the device")?;
     if let Ok(r) = find(store, name) {
-        wake(&r)?;
-        return Ok(r);
+        // One that goes to sleep may still be saving.
+        if !(asleep(store, name) && stop_began(&store.log_file(name))) {
+            wake(&r)?;
+            return Ok(r);
+        }
+        wait_for_end(&r)?;
     }
     // One copy after the other, also of different devices, or two could take the last free place.
     let _place = match copy {
@@ -692,6 +792,7 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
                 }
             }
             std::thread::spawn(move || child.wait());
+            let _ = fs::remove_file(sleep_note(store, name));
             return Ok(r);
         }
         if GIVE_UP.load(Ordering::Relaxed) {
@@ -737,7 +838,15 @@ const BOOT_LIMIT: Duration = Duration::from_secs(240);
 
 /// Stops a device and waits until the engine is gone, because it saves the state before that.
 pub fn stop(r: &Running) -> Result<()> {
-    wait_on(async { Control::connect(r).await?.shut_down().await })?;
+    let asked = wait_on(async { Control::connect(r).await?.shut_down().await });
+    // The engine can break the connection before it answers, and stops all the same.
+    if asked.is_err() && !stop_began(&Store::open()?.log_file(&r.name)) {
+        return asked;
+    }
+    wait_for_end(r)
+}
+
+fn wait_for_end(r: &Running) -> Result<()> {
     let began = Instant::now();
     while r.alive() {
         if began.elapsed() > Duration::from_secs(90) {
@@ -1087,6 +1196,20 @@ mod tests {
         let port = |line: &str| own_port(&line.split(' ').map(String::from).collect::<Vec<_>>());
         assert_eq!((port("-port 5570"), port("-verbose -ports 5580,5581")), (Some(5570), Some(5580)));
         assert_eq!((port("-port 5570 -grpc 9000"), port("-verbose"), port("-port")), (None, None, None));
+    }
+
+    #[test]
+    fn only_a_quiet_android_is_idle() {
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(600)).unwrap();
+        let after = |last, now| {
+            let mut idle = Idle { used: long_ago, last };
+            idle.quiet(now);
+            idle.used == long_ago
+        };
+        assert!(after(Some((100.0, 1000.0)), Some((1100.0, 7000.0))));
+        assert!(!after(Some((100.0, 1000.0)), Some((6100.0, 7000.0))), "a test runs");
+        assert!(!after(None, Some((0.0, 1.0))) && !after(Some((0.0, 1.0)), None), "nothing is known");
+        assert!(!after(Some((100.0, 1000.0)), Some((10.0, 90.0))), "Android started again");
     }
 
     #[test]

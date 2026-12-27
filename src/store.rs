@@ -46,6 +46,8 @@ pub struct Settings {
     pub copies: bool,
     /// How many of them may run at once, of all devices together.
     pub max_copies: usize,
+    /// Minutes until a device that nobody uses goes to sleep; 0 means never.
+    pub sleep_after: u32,
     /// The device that `forma` starts when no name is given.
     pub default_device: Option<String>,
 }
@@ -61,6 +63,7 @@ impl Default for Settings {
             sound: Sound::default(),
             copies: false,
             max_copies: 2,
+            sleep_after: 0,
             default_device: None,
         }
     }

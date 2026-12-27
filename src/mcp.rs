@@ -2,7 +2,7 @@
 
 use crate::catalog::{Catalog, dotted};
 use crate::download::{Jobs, Phase, human};
-use crate::engine::{self, Control, LAYOUTS, Running};
+use crate::engine::{self, Control, Idle, LAYOUTS, Running};
 use crate::spec::{self, Spec};
 use crate::store::{Store, valid_name};
 use crate::ui::{self, Wanted};
@@ -14,9 +14,10 @@ use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 
 const INSTRUCTIONS: &str = "\
@@ -49,6 +50,10 @@ name stays the same and it needs no more memory. Call pause_copy when a copy has
 Copies are off until the user turns them on in Forma under Settings, and the user sets how many may run at once. If \
 a tool says so, ask the user; do not work around it. Without copies use the device itself, with snapshot save and load \
 for a clean start.
+
+If the user turned sleep on in Settings, a device that nobody uses for some minutes saves its state and stops, and a \
+copy pauses. list_devices shows it as asleep or paused. Every tool wakes it by itself and it continues where it was; \
+adb on your own does not, so call wait_for_element or read_screen first.
 
 Several devices can run at once. Each one uses about 5 GB of memory. After the start use adb with the returned \
 adb_serial, or the tools here. The same from a shell: \
@@ -115,6 +120,39 @@ fn start_copy(store: &Store, p: &StartDevice) -> Result<Running> {
 struct Server {
     catalog: OnceCell<Catalog>,
     jobs: Jobs,
+    /// The devices that this server started, and when a tool last used each.
+    used: Used,
+}
+
+/// How long list_devices waits for one device.
+const ANSWER: Duration = Duration::from_secs(3);
+
+type Used = Arc<Mutex<HashMap<String, Instant>>>;
+
+/// Puts the devices of this server to sleep when nobody uses them. A device window looks after its own device.
+fn watch(used: &Used) {
+    let mut idle: HashMap<String, Idle> = HashMap::new();
+    loop {
+        std::thread::sleep(Idle::EVERY);
+        let Ok(store) = Store::open() else { continue };
+        let limit = Duration::from_secs(60 * u64::from(store.settings.sleep_after));
+        let names: Vec<String> = used.lock().unwrap().keys().cloned().collect();
+        idle.retain(|name, _| names.contains(name));
+        for name in names {
+            let Some(r) = engine::find(&store, &name).ok().filter(|_| !limit.is_zero()) else {
+                idle.remove(&name);
+                continue;
+            };
+            let Some(touched) = used.lock().unwrap().get(&name).copied() else { continue };
+            let state = idle.entry(name.clone()).or_insert_with(Idle::new);
+            if !window::is_open(&store, &name) && state.over(&r, touched, limit) {
+                idle.remove(&name);
+                if let Err(e) = engine::sleep(&store, &r) {
+                    eprintln!("{name} stays awake: {e:#}");
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -391,8 +429,14 @@ impl Server {
         self.catalog.get_or_try_init(|| async { tokio::task::spawn_blocking(Catalog::fetch).await? }).await
     }
 
+    fn touch(&self, device: &str) {
+        if let Some(used) = self.used.lock().unwrap().get_mut(device) {
+            *used = Instant::now();
+        }
+    }
+
     async fn control(&self, device: &str) -> Result<Control> {
-        // Any tool continues a paused copy.
+        // Any tool continues a paused copy and a device that sleeps.
         let running = self.with(device, |r| Ok(r.clone())).await?;
         Control::connect(&running).await
     }
@@ -403,12 +447,11 @@ impl Server {
         device: &str,
         work: impl FnOnce(&Running) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let running = engine::find(&Store::open()?, device)?;
-        tokio::task::spawn_blocking(move || {
-            engine::wake(&running)?;
-            work(&running)
-        })
-        .await?
+        self.touch(device);
+        let name = device.to_string();
+        let result = tokio::task::spawn_blocking(move || work(&engine::awake(&Store::open()?, &name, true)?)).await?;
+        self.touch(device);
+        result
     }
 
     async fn adb(&self, device: &str, args: Vec<String>) -> Result<String> {
@@ -493,21 +536,30 @@ impl Server {
                 let mut list = Vec::new();
                 for d in devices {
                     let mut entry = json!({"device": d.name, "image": d.image, "running": false});
+                    if engine::asleep(&store, &d.name) {
+                        entry["asleep"] = json!(true);
+                    }
                     if let Some(r) = running.iter().find(|r| r.name == d.name) {
                         entry["running"] = json!(true);
                         entry["adb_serial"] = json!(r.serial);
                         let open = window::is_open(&store, &d.name);
                         entry["mode"] = json!(if open { "window" } else { "headless" });
-                        if let Ok(mut c) = Control::connect(r).await {
-                            entry["booted"] = json!(c.booted().await.ok());
-                            entry["layout"] = json!(c.layout().await.ok().and_then(|l| LAYOUTS.get(l)).map(|l| l.name));
+                        // An engine that is stopping may never answer.
+                        let state = async {
+                            let mut c = Control::connect(r).await?;
+                            Ok::<_, anyhow::Error>((c.booted().await?, c.layout().await?))
+                        };
+                        if let Ok(Ok((booted, layout))) = tokio::time::timeout(ANSWER, state).await {
+                            entry["booted"] = json!(booted);
+                            entry["layout"] = json!(LAYOUTS.get(layout).map(|l| l.name));
                         }
                     }
                     list.push(entry);
                 }
                 for r in running.iter().filter(|r| r.is_copy()) {
                     let device = engine::split_copy(&r.name).0;
-                    let paused = async { Control::connect(r).await?.paused().await }.await.unwrap_or(false);
+                    let paused = async { Control::connect(r).await?.paused().await };
+                    let paused = matches!(tokio::time::timeout(ANSWER, paused).await, Ok(Ok(true)));
                     list.push(json!({"device": r.name, "copy_of": device, "running": true, "paused": paused,
                         "adb_serial": r.serial}));
                 }
@@ -538,12 +590,17 @@ impl Server {
 
     /// Make a device match a forma.toml: create it if needed, start it, install the apps, grant permissions, copy
     /// files and change settings. Only what changed is applied. Returns when Android and all apps are ready, a first
-    /// time after a minute or more. With copies it returns that many throwaway copies, each with everything
+    /// time after some minutes. With copies it returns that many throwaway copies, each with everything
     /// installed; use their names in the other tools. Removes apps, files and settings that it added earlier and
     /// that are no longer in the file.
     #[tool]
     async fn apply_environment(&self, Parameters(p): Parameters<Apply>) -> Result<String, String> {
-        text(tokio::task::spawn_blocking(move || apply(&p)).await.map_err(Into::into).flatten())
+        let result = tokio::task::spawn_blocking(move || apply(&p)).await.map_err(Into::into).flatten();
+        for device in result.iter().flat_map(|v| v["devices"].as_array()).flatten() {
+            let name = device["device"].as_str().unwrap_or_default().to_string();
+            self.used.lock().unwrap().insert(name, Instant::now());
+        }
+        text(result)
     }
 
     /// Create a device from an installed image. It can switch between phone, foldable, tablet and desktop.
@@ -561,7 +618,12 @@ impl Server {
             async {
                 let layout = p.layout.as_deref().map(engine::layout_number).transpose()?;
                 let wait = p.wait_for_boot || layout.is_some();
+                let store = Store::open()?;
+                let ran = engine::find(&store, &p.device).is_ok() && !p.copy;
                 let r = tokio::task::spawn_blocking(move || start(&p)).await??;
+                if !ran {
+                    self.used.lock().unwrap().insert(r.name.clone(), Instant::now());
+                }
                 let open = window::is_open(&Store::open()?, &r.name);
                 let mut answer = json!({"started": r.name, "adb_serial": r.serial, "booted": false,
                     "mode": if open { "window" } else { "headless" }});
@@ -585,7 +647,12 @@ impl Server {
     async fn stop_device(&self, Parameters(p): Parameters<Name>) -> Result<String, String> {
         text(
             async {
+                let store = Store::open()?;
+                if engine::asleep(&store, &p.device) && engine::find(&store, &p.device).is_err() {
+                    bail!("{} sleeps, so it is stopped and saved already", p.device);
+                }
                 self.control(&p.device).await?.shut_down().await?;
+                self.used.lock().unwrap().remove(&p.device);
                 Ok(json!({"stopping": p.device}))
             }
             .await,
@@ -788,7 +855,10 @@ impl ServerHandler for Server {
 
 #[tokio::main]
 pub async fn run() -> Result<()> {
-    Server::default().serve(rmcp::transport::stdio()).await?.waiting().await?;
+    let server = Server::default();
+    let used = server.used.clone();
+    std::thread::spawn(move || watch(&used));
+    server.serve(rmcp::transport::stdio()).await?.waiting().await?;
     Ok(())
 }
 

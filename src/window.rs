@@ -3,7 +3,7 @@
 
 use crate::app::{CARD, INK, LINE, MINT, PANEL, QUIET, RED, style};
 use crate::controls::{self, Controls, Request};
-use crate::engine::{self, LAYOUTS, Running};
+use crate::engine::{self, Idle, LAYOUTS, Running};
 use crate::screen::{Action, Session};
 use crate::store::{Store, capture_file};
 use anyhow::{Context, Result, bail};
@@ -14,7 +14,7 @@ use eframe::egui::{
 use std::fs::{self, File};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,43 @@ const LONG: f32 = 760.0;
 
 type Started = Arc<Mutex<Option<Result<Running, String>>>>;
 
+/// What the window shares with the thread that puts the device to sleep.
+struct Rest {
+    running: Mutex<Option<Running>>,
+    used: Mutex<Instant>,
+    /// That thread paused the copy.
+    paused: AtomicBool,
+}
+
+fn watch(rest: &Rest, ctx: &egui::Context) {
+    let mut idle = Idle::new();
+    loop {
+        std::thread::sleep(Idle::EVERY);
+        let running = rest.running.lock().unwrap().clone().filter(Running::alive);
+        let (Some(r), Ok(store)) = (running, Store::open()) else {
+            idle = Idle::new();
+            continue;
+        };
+        let limit = Duration::from_secs(60 * u64::from(store.settings.sleep_after));
+        let used = *rest.used.lock().unwrap();
+        if limit.is_zero() {
+            idle = Idle::new();
+        } else if idle.over(&r, used, limit) {
+            idle = Idle::new();
+            // A failure leaves the device awake, and the next round tries again.
+            let slept = engine::sleep(&store, &r).is_ok();
+            rest.paused.store(slept && r.is_copy(), Ordering::Relaxed);
+            ctx.request_repaint();
+        }
+    }
+}
+
 struct Window {
     name: String,
+    store: Store,
+    rest: Arc<Rest>,
+    /// The device sleeps, and the window waits for a click.
+    asleep: bool,
     log: PathBuf,
     runtime: tokio::runtime::Runtime,
     started: Started,
@@ -74,6 +109,10 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
     store.device(device)?;
     let lock = File::create(lock_file(&store, name))?;
     match lock.try_lock() {
+        // Its window is there and waits.
+        Err(fs::TryLockError::WouldBlock) if engine::asleep(&store, name) => {
+            return engine::awake(&store, name, false).map(drop);
+        }
         Err(fs::TryLockError::WouldBlock) => bail!("The window of {name} is already open"),
         other => other.context("Cannot lock the device window")?,
     }
@@ -103,6 +142,14 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
             style(&cc.egui_ctx);
             let started = Started::default();
             let (slot, ctx, device) = (started.clone(), cc.egui_ctx.clone(), name.clone());
+            let rest = Arc::new(Rest {
+                running: Mutex::default(),
+                used: Mutex::new(Instant::now()),
+                paused: AtomicBool::new(false),
+            });
+            let (resting, watched) = (rest.clone(), cc.egui_ctx.clone());
+            std::thread::spawn(move || watch(&resting, &watched));
+            let place = store.clone();
             std::thread::spawn(move || {
                 let result = engine::start(&store, &device, false, &options).map_err(|e| format!("{e:#}"));
                 *slot.lock().unwrap() = Some(result);
@@ -110,6 +157,9 @@ pub fn run(store: Store, name: &str, options: Vec<String>) -> Result<()> {
             });
             Ok(Box::new(Window {
                 name,
+                store: place,
+                rest,
+                asleep: false,
                 log,
                 runtime,
                 started,
@@ -202,6 +252,7 @@ impl Window {
         if let Some(result) = self.started.lock().unwrap().take() {
             match result {
                 Ok(r) => {
+                    *self.rest.running.lock().unwrap() = Some(r.clone());
                     let session = Session::open(self.runtime.handle(), ctx.clone(), r);
                     if self.stopping {
                         session.send(Action::Stop);
@@ -276,13 +327,46 @@ impl Window {
             ctx.request_repaint_after(Duration::from_millis(100));
             if self.stopped.lock().unwrap().as_ref().is_some_and(|r| !r.alive()) {
                 match engine::check_end(&self.name, &self.log) {
+                    Ok(()) if engine::asleep(&self.store, &self.name) && !self.stopping => {
+                        self.asleep = true;
+                        self.ending = None;
+                        *self.stopped.lock().unwrap() = None;
+                    }
                     Ok(()) => self.leave = true,
                     Err(e) => self.error = Some(format!("{e:#}")),
                 }
             }
         }
+        self.rest(ctx);
         if self.leave {
             ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    /// Notes that the user does something, and wakes the device for it.
+    fn rest(&mut self, ctx: &egui::Context) {
+        let used = ctx.input(|i| i.pointer.any_down() || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. })));
+        if used {
+            *self.rest.used.lock().unwrap() = Instant::now();
+        }
+        if self.asleep {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            // An AI agent can wake it too.
+            if !self.leave && (used || !engine::asleep(&self.store, &self.name)) {
+                self.asleep = false;
+                let (slot, ctx) = (self.started.clone(), ctx.clone());
+                let (store, name) = (self.store.clone(), self.name.clone());
+                std::thread::spawn(move || {
+                    let result = engine::awake(&store, &name, false).map_err(|e| format!("{e:#}"));
+                    *slot.lock().unwrap() = Some(result);
+                    ctx.request_repaint();
+                });
+            }
+        } else if used
+            && self.rest.paused.swap(false, Ordering::Relaxed)
+            && let Some(r) = self.rest.running.lock().unwrap().clone()
+        {
+            std::thread::spawn(move || engine::wake(&r));
         }
     }
 
@@ -290,7 +374,7 @@ impl Window {
     fn stop(&mut self) {
         // An engine that hangs must not hold the window forever.
         let stuck = self.ending.is_some_and(|t| t.elapsed() > Duration::from_secs(60));
-        if self.error.is_some() || stuck {
+        if self.error.is_some() || self.asleep || stuck {
             self.leave = true;
         }
         if self.stopping || self.ending.is_some() {
@@ -347,6 +431,9 @@ impl Window {
                 let what = if self.saves { "Saving the state" } else { "Stopping" };
                 let outside = "Stopped from a terminal or by an AI agent.\n";
                 Some((format!("{}{what}", if self.stopping { "" } else { outside }), QUIET, true))
+            }
+            _ if self.asleep || self.rest.paused.load(Ordering::Relaxed) => {
+                Some(("Asleep. Click to continue".into(), QUIET, false))
             }
             (_, Some((text, _))) => Some((text.clone(), QUIET, false)),
             _ if !booted => Some(("Android is starting".into(), QUIET, true)),
