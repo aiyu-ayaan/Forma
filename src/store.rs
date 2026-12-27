@@ -42,6 +42,10 @@ pub struct Settings {
     /// Keep what runs on a device when it stops, so the next start continues there.
     pub save_state: bool,
     pub sound: Sound,
+    /// Throwaway copies are off until the user turns them on, because each takes several GB of memory.
+    pub copies: bool,
+    /// How many of them may run at once, of all devices together.
+    pub max_copies: usize,
     /// The device that `forma` starts when no name is given.
     pub default_device: Option<String>,
 }
@@ -55,6 +59,8 @@ impl Default for Settings {
             accepted: BTreeMap::new(),
             save_state: true,
             sound: Sound::default(),
+            copies: false,
+            max_copies: 2,
             default_device: None,
         }
     }

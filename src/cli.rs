@@ -39,7 +39,7 @@ Options for the start:
   --cold-boot             boot Android fresh this time; the state is still saved at the stop
   --no-snapshot           boot fresh and do not save the state
   --copy                  start a throwaway copy: it begins at the saved state, changes nothing on the device and
-                          is gone at the stop. Several copies can run at once, but not beside the device itself
+                          is gone at the stop. Turn copies on in Settings first. Several copies can run at once, but not beside the device itself
   --from SNAPSHOT         with --copy: begin at this snapshot. Copies that run together need the same one
   --wipe-data             delete all apps and files of the device first; asks before
 
@@ -103,8 +103,8 @@ fn parse_up(mut args: impl Iterator<Item = String>) -> Result<Up> {
             "-window" => up.headless = false,
             "-accept-licence" | "-accept-license" => up.accept = true,
             "-copies" => {
-                let count = args.next().and_then(|n| n.parse().ok()).filter(|n| (1..=MOST_COPIES).contains(n));
-                up.copies = Some(count.with_context(|| format!("--copies needs a number from 1 to {MOST_COPIES}"))?);
+                let count = args.next().and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+                up.copies = Some(count.context("--copies needs a number")?);
             }
             _ if arg.starts_with('-') => bail!("Unknown option {arg}. See `{APP} --help`"),
             _ => up.file = arg.into(),
@@ -112,9 +112,6 @@ fn parse_up(mut args: impl Iterator<Item = String>) -> Result<Up> {
     }
     Ok(up)
 }
-
-/// Each copy needs about 4 GB of memory.
-pub const MOST_COPIES: usize = 16;
 
 #[derive(Debug, Default, PartialEq)]
 struct Capture {
@@ -198,6 +195,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
             "-cold-boot" => start.engine.push("-no-snapshot-load".into()),
             "-wipe-data" => start.wipe = true,
             "-copy" => start.copy = true,
+            "-read-only" => bail!("Use --copy, which also protects the data of the device"),
             "-from" => from = Some(args.next().context("--from needs the name of a snapshot")?),
             "-qemu" => {
                 start.engine.push(arg);
@@ -689,6 +687,7 @@ mod tests {
         for bad in [
             "begin",
             "up --copies 0",
+            "@one -read-only",
             "up --wipe-data",
             "record one two",
             "record --time-limit x",

@@ -4,7 +4,7 @@ use crate::catalog::{Catalog, Package};
 use crate::download::{self, Job, Jobs, Phase, human};
 use crate::engine::{self, Running};
 use crate::storage::Usage;
-use crate::store::{Device, Sound, Store};
+use crate::store::{Device, Settings, Sound, Store};
 use crate::window;
 use crate::{APP, TITLE};
 use anyhow::Result;
@@ -818,7 +818,8 @@ impl App {
 
         group(ui, "Devices");
         let mut store = self.store.lock().unwrap();
-        let before = (store.settings.save_state, store.settings.sound);
+        let ours = |s: &Settings| (s.save_state, s.sound, s.copies, s.max_copies);
+        let before = ours(&store.settings);
         row(ui, "Next start", "Your apps and files stay either way.", |ui, _| {
             let quick = &mut store.settings.save_state;
             choice(ui, quick, &[(true, "Quick boot"), (false, "Cold boot")]);
@@ -843,7 +844,20 @@ impl App {
                 .small(),
             );
         });
-        if before != (store.settings.save_state, store.settings.sound)
+        let hint = "Copies of a device that change nothing on it, for tests and AI agents.";
+        row(ui, "Throwaway copies", hint, |ui, _| {
+            choice(ui, &mut store.settings.copies, &[(false, "Off"), (true, "On")]);
+            if store.settings.copies {
+                ui.horizontal(|ui| {
+                    let label = ui.label("At most");
+                    let most = egui::DragValue::new(&mut store.settings.max_copies).range(1..=16);
+                    ui.add(most).labelled_by(label.id);
+                    ui.label("at once");
+                });
+            }
+            ui.label(quiet("Each copy takes about 5 GB of memory. AI agents cannot change this.").small());
+        });
+        if before != ours(&store.settings)
             && let Err(e) = store.save()
         {
             self.say(format!("{e:#}"));

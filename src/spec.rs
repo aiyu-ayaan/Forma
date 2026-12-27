@@ -303,6 +303,8 @@ impl Spec {
     /// Prepares the device if anything changed, and then starts `count` throwaway copies of it.
     fn copies(&self, store: &Store, count: usize, headless: bool, tell: &dyn Fn(&str)) -> Result<Vec<Running>> {
         let _one = self.lock(store)?;
+        // Before the device is prepared, which takes a while.
+        engine::allow_copies(store, count)?;
         let device = self.ready_device(store, tell)?;
         if engine::find(store, &self.name).is_ok() {
             bail!(
@@ -414,6 +416,17 @@ impl Spec {
 
     /// What the engine forgets at each stop.
     fn finish(&self, r: &Running) -> Result<()> {
+        // adb can lose the device once more, some seconds after a snapshot was loaded.
+        for _ in 0..3 {
+            if self.try_finish(r).is_ok() {
+                return Ok(());
+            }
+            engine::wait_for_adb(r)?;
+        }
+        self.try_finish(r)
+    }
+
+    fn try_finish(&self, r: &Running) -> Result<()> {
         engine::set_layout(r, self.layout)?;
         let open = if self.ports.is_empty() { Vec::new() } else { Port::all(r)? };
         for port in self.ports.iter().map(|&p| Port { back: true, computer: p, device: p }) {

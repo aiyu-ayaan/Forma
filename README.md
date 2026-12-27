@@ -212,7 +212,9 @@ Different devices can run at the same time. Each one uses about 4 GB of memory. 
 
 ## Throwaway copies
 
-Boot a device once, set it up and stop it. Then start as many copies as the memory allows:
+Copies are off at first. Turn them on in Settings under **Throwaway copies**, and choose how many may run at once, for all devices together. The first choice is 2. Each copy takes about 5 GB of memory. The limit counts for the command line and for AI agents too, and no MCP tool can change it. On a computer without a desktop set `"copies": true` and `"max_copies"` in `~/.config/forma/settings.json`.
+
+Boot a device once, set it up and stop it. Then start copies of it:
 
 ```sh
 forma start phone --copy                 # begins at the saved state of phone

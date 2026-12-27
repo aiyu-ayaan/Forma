@@ -86,6 +86,24 @@ pub fn new_copy(store: &Store, device: &str) -> Result<(String, File)> {
     bail!("Too many devices are running")
 }
 
+/// Whether the user allows `more` copies beside those that run. The user alone changes this, in Settings.
+pub fn allow_copies(store: &Store, more: usize) -> Result<()> {
+    let run = running(&store.devices()).iter().filter(|r| r.is_copy()).count();
+    copies_fit(store.settings.copies, store.settings.max_copies, run, more)
+}
+
+fn copies_fit(on: bool, most: usize, run: usize, more: usize) -> Result<()> {
+    if !on {
+        bail!("Throwaway copies are turned off. Only the user can turn them on, in Forma under Settings");
+    }
+    if run + more > most {
+        bail!(
+            "At most {most} throwaway copies may run at once, and {run} run now. The user can change this in Settings"
+        );
+    }
+    Ok(())
+}
+
 /// Distance from the port of a device to its control port, where Forma chooses both.
 const GRPC: u16 = 3000;
 
@@ -203,7 +221,7 @@ pub fn load_snapshot(r: &Running, name: &str) -> Result<()> {
 
 /// Waits until Android answers adb and can install apps. On a first boot the connection breaks once more after the
 /// engine has reported the end of the boot, so one answer is not enough.
-fn wait_for_adb(r: &Running) -> Result<()> {
+pub fn wait_for_adb(r: &Running) -> Result<()> {
     let began = Instant::now();
     let mut answers = 0;
     while answers < 2 {
@@ -454,6 +472,16 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
     if let Ok(r) = find(store, name) {
         return Ok(r);
     }
+    // One copy after the other, also of different devices, or two could take the last free place.
+    let _place = match copy {
+        Some(_) => {
+            let place = File::create(store.avd_home().join("copies.lock"))?;
+            place.lock().context("Cannot lock the copies")?;
+            allow_copies(store, 1)?;
+            Some(place)
+        }
+        None => None,
+    };
     if copy.is_none() {
         check_copies(store, name)?;
     } else if find(store, base).is_ok() {
@@ -908,6 +936,14 @@ mod tests {
         let port = |line: &str| own_port(&line.split(' ').map(String::from).collect::<Vec<_>>());
         assert_eq!((port("-port 5570"), port("-verbose -ports 5580,5581")), (Some(5570), Some(5580)));
         assert_eq!((port("-port 5570 -grpc 9000"), port("-verbose"), port("-port")), (None, None, None));
+    }
+
+    #[test]
+    fn copies_need_the_permission_of_the_user() {
+        assert!(!crate::store::Settings::default().copies);
+        assert!(copies_fit(false, 9, 0, 1).is_err());
+        assert!(copies_fit(true, 2, 1, 1).is_ok() && copies_fit(true, 2, 2, 1).is_err());
+        assert!(copies_fit(true, 2, 0, 3).is_err());
     }
 
     #[test]

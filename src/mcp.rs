@@ -1,7 +1,6 @@
 //! MCP server over stdin and stdout. It opens no network port, so only the program that started it can use it.
 
 use crate::catalog::{Catalog, dotted};
-use crate::cli::MOST_COPIES;
 use crate::download::{Jobs, Phase, human};
 use crate::engine::{self, Control, LAYOUTS, Running};
 use crate::spec::{self, Spec};
@@ -46,7 +45,11 @@ file; write one when a test needs apps or settings. The strongest use is apply_e
 prepared once, and each copy then starts within seconds with everything installed. Give every test or agent its own \
 copy, work on it with tap_element and the other tools, stop it with stop_device and start new ones for the next run.
 
-Several devices can run at once. Each one uses about 4 GB of memory. After the start use adb with the returned \
+Copies are off until the user turns them on in Forma under Settings, and the user sets how many may run at once. If \
+a tool says so, ask the user; do not work around it. Without copies use the device itself, with snapshot save and load \
+for a clean start.
+
+Several devices can run at once. Each one uses about 5 GB of memory. After the start use adb with the returned \
 adb_serial, or the tools here. The same from a shell: \
 `forma list`, `forma start NAME --headless`, `forma stop NAME`; see `forma --help`.
 
@@ -332,8 +335,8 @@ impl Environment {
 struct Apply {
     #[serde(flatten)]
     environment: Environment,
-    /// Start this many throwaway copies of the finished device, 1 to 16, instead of the device itself. Each needs
-    /// about 4 GB of memory.
+    /// Start this many throwaway copies of the finished device, instead of the device itself. Each needs
+    /// about 5 GB of memory.
     copies: Option<usize>,
     /// headless (default) or window.
     #[serde(default)]
@@ -341,8 +344,8 @@ struct Apply {
 }
 
 fn apply(p: &Apply) -> Result<serde_json::Value> {
-    if p.copies.is_some_and(|n| !(1..=MOST_COPIES).contains(&n)) {
-        bail!("copies goes from 1 to {MOST_COPIES}");
+    if p.copies == Some(0) {
+        bail!("copies starts at 1. Leave it out for the device itself");
     }
     let headless = matches!(p.mode, Mode::Headless);
     if !headless && !engine::has_screen() {
