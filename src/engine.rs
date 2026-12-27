@@ -1,5 +1,6 @@
 //! Starts Google's emulator engine without its window and controls it over gRPC.
 
+use crate::download::human;
 use crate::store::{Device, Store, read_ini, valid_name};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
@@ -19,6 +20,7 @@ pub mod api {
 }
 use api::emulator_controller_client::EmulatorControllerClient;
 use api::keyboard_event::KeyEventType;
+use api::vm_run_state::RunState;
 
 pub struct Layout {
     pub name: &'static str,
@@ -86,10 +88,103 @@ pub fn new_copy(store: &Store, device: &str) -> Result<(String, File)> {
     bail!("Too many devices are running")
 }
 
-/// Whether the user allows `more` copies beside those that run. The user alone changes this, in Settings.
-pub fn allow_copies(store: &Store, more: usize) -> Result<()> {
+/// Whether the user allows `more` copies of a device beside those that run, and whether the memory is enough. The user
+/// alone changes the limit, in Settings.
+pub fn allow_copies(store: &Store, device: &str, more: usize) -> Result<()> {
     let run = running(&store.devices()).iter().filter(|r| r.is_copy()).count();
-    copies_fit(store.settings.copies, store.settings.max_copies, run, more)
+    copies_fit(store.settings.copies, store.settings.max_copies, run, more)?;
+    // The engine notes there what Android really gets, which can be more than the device asks for.
+    let known = store.device(device).ok().and_then(|d| {
+        read_ini(&d.dir.join("hardware-qemu.ini")).get("hw.ramSize")?.trim_end_matches(['M', 'm']).parse().ok()
+    });
+    memory_fits(free_memory(), known.unwrap_or(4096), more)
+}
+
+/// What the engine itself takes beside the memory of Android, in MB. Measured with Android 17: 1.1 to 1.2 GB.
+const ENGINE_MEMORY: u64 = 1200;
+
+/// All in MB. An unknown amount of free memory stops nothing.
+fn memory_fits(free: Option<u64>, android: u64, more: usize) -> Result<()> {
+    let need = (android + ENGINE_MEMORY) * more as u64;
+    match free.filter(|f| *f < need) {
+        Some(free) => bail!(
+            "Not enough memory: {} for {more} more throwaway copies, but only {} are free. Reset a copy that runs \
+             instead, or stop one",
+            human(need << 20),
+            human(free << 20)
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Memory that programs can still get without swapping, in MB.
+#[cfg(not(windows))]
+fn free_memory() -> Option<u64> {
+    let info = fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    line.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb / 1024)
+}
+
+#[cfg(windows)]
+fn free_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: the structure is plain numbers, and Windows needs its size in the first field.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullAvailPhys >> 20)
+    }
+}
+
+/// Stops the processor of a copy. It keeps its memory, which the system can then move out more easily.
+pub fn pause(r: &Running) -> Result<()> {
+    if !r.is_copy() {
+        bail!("Only a throwaway copy can pause");
+    }
+    wait_on(async { Control::connect(r).await?.set_state(RunState::Paused).await })
+}
+
+/// Continues a paused copy. Does nothing to any other device.
+pub fn wake(r: &Running) -> Result<()> {
+    if r.is_copy() && wait_on(async { Control::connect(r).await?.wake().await })? {
+        wait_for_adb(r)?;
+    }
+    Ok(())
+}
+
+/// Takes a copy back to the moment where it began. The engine loads no snapshot into a running copy, so this starts it
+/// again under the same name. A window of the copy closes.
+pub fn reset(r: &Running) -> Result<()> {
+    if !r.is_copy() {
+        bail!("Only a throwaway copy can be reset. On a device load a snapshot");
+    }
+    if r.begin.is_empty() {
+        bail!("{} began with a fresh boot, so there is no moment to go back to. Stop it and start a new copy", r.name);
+    }
+    let store = Store::open()?;
+    wake(r)?;
+    let layout = wait_on(async { Control::connect(r).await?.layout().await })?;
+    let ports: Vec<Port> = Port::all(r)?.into_iter().filter(|p| p.back).collect();
+    stop(r)?;
+    let r = &start(&store, &r.name, true, &["-snapshot".into(), r.begin.clone()])?;
+    wait_for_boot(r)?;
+    // The snapshot is always a phone without ports.
+    again(r, || {
+        set_layout(r, layout)?;
+        let open = Port::all(r)?;
+        ports.iter().filter(|p| !open.contains(p)).try_for_each(|p| p.open(r))
+    })
+}
+
+/// adb can lose the device once more, some seconds after a snapshot was loaded. `work` must bear a repetition.
+pub fn again(r: &Running, work: impl Fn() -> Result<()>) -> Result<()> {
+    for _ in 0..3 {
+        if work().is_ok() {
+            return Ok(());
+        }
+        wait_for_adb(r)?;
+    }
+    work()
 }
 
 fn copies_fit(on: bool, most: usize, run: usize, more: usize) -> Result<()> {
@@ -470,6 +565,7 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
     let lock = File::create(start_lock(store, base))?;
     lock.lock().context("Cannot lock the device")?;
     if let Ok(r) = find(store, name) {
+        wake(&r)?;
         return Ok(r);
     }
     // One copy after the other, also of different devices, or two could take the last free place.
@@ -477,7 +573,7 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
         Some(_) => {
             let place = File::create(store.avd_home().join("copies.lock"))?;
             place.lock().context("Cannot lock the copies")?;
-            allow_copies(store, 1)?;
+            allow_copies(store, base, 1)?;
             Some(place)
         }
         None => None,
@@ -687,6 +783,24 @@ impl Control {
         Ok(self.0.get_status(()).await?.into_inner().booted)
     }
 
+    async fn set_state(&mut self, state: RunState) -> Result<()> {
+        self.0.set_vm_state(api::VmRunState { state: state as i32 }).await?;
+        Ok(())
+    }
+
+    pub async fn paused(&mut self) -> Result<bool> {
+        Ok(self.0.get_vm_state(()).await?.into_inner().state == RunState::Paused as i32)
+    }
+
+    /// True if the device was paused.
+    async fn wake(&mut self) -> Result<bool> {
+        let paused = self.paused().await?;
+        if paused {
+            self.set_state(RunState::Running).await?;
+        }
+        Ok(paused)
+    }
+
     pub async fn screenshot(&mut self) -> Result<Vec<u8>> {
         let format = api::ImageFormat { format: api::image_format::ImgFormat::Png as i32, ..Default::default() };
         let image = self.0.get_screenshot(format).await?.into_inner().image;
@@ -797,8 +911,8 @@ impl Control {
         let running = self.1.clone();
         if running.is_copy() {
             // Nothing of it is kept.
-            self.0.set_vm_state(api::VmRunState { state: api::vm_run_state::RunState::Shutdown as i32 }).await?;
-            return Ok(());
+            self.wake().await?;
+            return self.set_state(RunState::Shutdown).await;
         }
         // A failure must not keep the device on; the next start delivers the video.
         let _ = tokio::task::spawn_blocking(move || running.finish_recording()).await;
@@ -807,8 +921,7 @@ impl Control {
         let _ = self.rotate(0).await;
         // Without a saved state the engine stops like a pulled plug, so Android writes its files first.
         let _ = self.shell("sync".into()).await;
-        self.0.set_vm_state(api::VmRunState { state: api::vm_run_state::RunState::Shutdown as i32 }).await?;
-        Ok(())
+        self.set_state(RunState::Shutdown).await
     }
 }
 
@@ -936,6 +1049,13 @@ mod tests {
         let port = |line: &str| own_port(&line.split(' ').map(String::from).collect::<Vec<_>>());
         assert_eq!((port("-port 5570"), port("-verbose -ports 5580,5581")), (Some(5570), Some(5580)));
         assert_eq!((port("-port 5570 -grpc 9000"), port("-verbose"), port("-port")), (None, None, None));
+    }
+
+    #[test]
+    fn copies_need_enough_memory() {
+        assert!(memory_fits(Some(5296), 4096, 1).is_ok() && memory_fits(Some(5295), 4096, 1).is_err());
+        assert!(memory_fits(Some(10000), 4096, 2).is_err() && memory_fits(None, 4096, 9).is_ok());
+        assert!(!cfg!(any(windows, target_os = "linux")) || free_memory().is_some_and(|m| m > 0));
     }
 
     #[test]

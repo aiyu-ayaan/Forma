@@ -43,7 +43,8 @@ Terraform for a server. If the project of the user has one, use it instead of cr
 what would change, apply_environment makes it so, and a second call changes nothing. environment_format explains the \
 file; write one when a test needs apps or settings. The strongest use is apply_environment with copies: the device is \
 prepared once, and each copy then starts within seconds with everything installed. Give every test or agent its own \
-copy, work on it with tap_element and the other tools, stop it with stop_device and start new ones for the next run.
+copy and work on it with tap_element and the other tools. Between two tests call reset_copy: the \
+name stays the same and it needs no more memory. Call pause_copy when a copy has to wait. Stop your copies at the end.
 
 Copies are off until the user turns them on in Forma under Settings, and the user sets how many may run at once. If \
 a tool says so, ask the user; do not work around it. Without copies use the device itself, with snapshot save and load \
@@ -133,6 +134,19 @@ struct ImageId {
 struct Name {
     /// Device name from list_devices.
     device: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Pause {
+    /// Name of the copy, like phone~5556.
+    device: String,
+    /// false continues it.
+    #[serde(default = "yes")]
+    paused: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -378,7 +392,9 @@ impl Server {
     }
 
     async fn control(&self, device: &str) -> Result<Control> {
-        Control::connect(&engine::find(&Store::open()?, device)?).await
+        // Any tool continues a paused copy.
+        let running = self.with(device, |r| Ok(r.clone())).await?;
+        Control::connect(&running).await
     }
 
     /// Does slow work with a running device beside the server.
@@ -388,7 +404,11 @@ impl Server {
         work: impl FnOnce(&Running) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let running = engine::find(&Store::open()?, device)?;
-        tokio::task::spawn_blocking(move || work(&running)).await?
+        tokio::task::spawn_blocking(move || {
+            engine::wake(&running)?;
+            work(&running)
+        })
+        .await?
     }
 
     async fn adb(&self, device: &str, args: Vec<String>) -> Result<String> {
@@ -487,7 +507,9 @@ impl Server {
                 }
                 for r in running.iter().filter(|r| r.is_copy()) {
                     let device = engine::split_copy(&r.name).0;
-                    list.push(json!({"device": r.name, "copy_of": device, "running": true, "adb_serial": r.serial}));
+                    let paused = async { Control::connect(r).await?.paused().await }.await.unwrap_or(false);
+                    list.push(json!({"device": r.name, "copy_of": device, "running": true, "paused": paused,
+                        "adb_serial": r.serial}));
                 }
                 Ok(json!(list))
             }
@@ -568,6 +590,21 @@ impl Server {
             }
             .await,
         )
+    }
+
+    /// Take a throwaway copy back to the moment where it began, with its layout and ports. Use it between two tests
+    /// instead of a second copy: it needs no more memory and the name stays the same. A window of the copy closes.
+    #[tool(annotations(destructive_hint = true))]
+    async fn reset_copy(&self, Parameters(p): Parameters<Name>) -> Result<String, String> {
+        text(self.with(&p.device, engine::reset).await.map(|()| json!({"reset": p.device})))
+    }
+
+    /// Pause a throwaway copy while you do something else for a while: it then uses almost no processor time. Every
+    /// other tool continues it by itself. Before you use adb on your own call this with paused false.
+    #[tool]
+    async fn pause_copy(&self, Parameters(p): Parameters<Pause>) -> Result<String, String> {
+        let work = move |r: &Running| if p.paused { engine::pause(r) } else { Ok(()) };
+        text(self.with(&p.device, work).await.map(|()| json!({"device": p.device, "paused": p.paused})))
     }
 
     /// Switch a running device to phone, foldable, tablet or desktop.

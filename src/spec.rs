@@ -304,7 +304,7 @@ impl Spec {
     fn copies(&self, store: &Store, count: usize, headless: bool, tell: &dyn Fn(&str)) -> Result<Vec<Running>> {
         let _one = self.lock(store)?;
         // Before the device is prepared, which takes a while.
-        engine::allow_copies(store, count)?;
+        engine::allow_copies(store, &self.name, count)?;
         let device = self.ready_device(store, tell)?;
         if engine::find(store, &self.name).is_ok() {
             bail!(
@@ -416,14 +416,7 @@ impl Spec {
 
     /// What the engine forgets at each stop.
     fn finish(&self, r: &Running) -> Result<()> {
-        // adb can lose the device once more, some seconds after a snapshot was loaded.
-        for _ in 0..3 {
-            if self.try_finish(r).is_ok() {
-                return Ok(());
-            }
-            engine::wait_for_adb(r)?;
-        }
-        self.try_finish(r)
+        engine::again(r, || self.try_finish(r))
     }
 
     fn try_finish(&self, r: &Running) -> Result<()> {

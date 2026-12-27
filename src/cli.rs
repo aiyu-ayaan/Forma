@@ -19,6 +19,8 @@ Forma runs Android devices in their own window.
   forma start NAME        start another device
   forma list              show your devices
   forma stop [NAME]       save and stop a device
+  forma reset [COPY]      take a throwaway copy back to where it began, under the same name; its window closes
+  forma pause [COPY]      stop its processor; the next command for it continues it, and so does `forma resume`
   forma screenshot        save a picture of the screen
   forma record            record a video with sound until Ctrl+C, at most 4 hours
   forma scan [FOLDER]     find images and devices that are already on a drive and add them
@@ -77,6 +79,9 @@ enum Command {
     /// Without a name: the only device that runs.
     Stop(Option<String>),
     Start(Start),
+    Reset(Option<String>),
+    Pause(Option<String>),
+    Resume(Option<String>),
     Init,
     Plan(PathBuf),
     Up(Up),
@@ -162,6 +167,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         Some("list") => return Ok(Command::List),
         Some("scan") => return Ok(Command::Scan(args.nth(1).map(PathBuf::from))),
         Some("stop") => return Ok(Command::Stop(args.nth(1))),
+        Some("reset") => return Ok(Command::Reset(args.nth(1))),
+        Some("pause") => return Ok(Command::Pause(args.nth(1))),
+        Some("resume") => return Ok(Command::Resume(args.nth(1))),
         Some("init") => return Ok(Command::Init),
         Some("plan") => return Ok(Command::Plan(parse_up(args.skip(1))?.file)),
         Some("down") => return Ok(Command::Down(parse_up(args.skip(1))?.file)),
@@ -271,6 +279,9 @@ pub fn run() -> Result<()> {
             let status = engine::command(&Store::open()?)?.args(args).status()?;
             std::process::exit(status.code().unwrap_or(1))
         }
+        Command::Reset(name) => engine::reset(&the_running(name)?),
+        Command::Pause(name) => engine::pause(&the_running(name)?),
+        Command::Resume(name) => engine::wake(&the_running(name)?),
         Command::Init => {
             // Never over a file that is there.
             let mut file =
@@ -299,6 +310,7 @@ pub fn run() -> Result<()> {
         Command::Start(s) => start(s),
         Command::Screenshot(c) => {
             let running = the_running(c.name)?;
+            engine::wake(&running)?;
             let file = c.file.unwrap_or_else(|| capture_file(&running.name, "png"));
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             let png = runtime.block_on(async { Control::connect(&running).await?.screenshot().await })?;
@@ -607,6 +619,7 @@ mod tests {
         assert_eq!(read("-list-avds").unwrap(), Command::List);
         assert_eq!(read("stop one").unwrap(), Command::Stop(Some("one".into())));
         assert_eq!(read("list").unwrap(), Command::List);
+        assert_eq!(read("reset one~5556").unwrap(), Command::Reset(Some("one~5556".into())));
         let up = Up { file: "a.toml".into(), headless: true, copies: Some(2), accept: false };
         assert_eq!(read("up a.toml --copies 2 --headless").unwrap(), Command::Up(up));
         assert_eq!(read("plan").unwrap(), Command::Plan(spec::FILE.into()));

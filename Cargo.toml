@@ -43,7 +43,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [build-dependencies]
 protox = "0.10"

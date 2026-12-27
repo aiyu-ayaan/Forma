@@ -224,7 +224,17 @@ forma start phone --copy --from clean    # begins at the snapshot "clean"
 
 A copy is called after its device and its port, for example `phone~5556`. That name works in every other command, such as `forma stop phone~5556`. Everything a copy changes is gone when it stops, and the device stays as it was. While copies run, the device itself cannot start, move or be wiped. Copies of one device that run together must begin at the same point. A copy cannot record videos. Its changes are in the folder for temporary files, which on many systems is in memory.
 
-AI agents get a copy with `copy` in `start_device`.
+Use few copies and use them again:
+
+```sh
+forma reset phone~5556        # back to where the copy began, for the next test; its window closes
+forma pause phone~5556        # no processor time while it waits; the next command continues it
+forma resume phone~5556       # continue it, for example before you use adb yourself
+```
+
+Forma refuses a copy that does not fit into the free memory.
+
+AI agents get a copy with `copy` in `start_device`, and use it again with `reset_copy` and `pause_copy`.
 
 ## Devices as code: forma.toml
 
