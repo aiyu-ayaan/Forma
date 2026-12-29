@@ -2,14 +2,15 @@
 //! Every device window is its own process, so one device never holds up another.
 
 use crate::app::{CARD, INK, LINE, MINT, PANEL, QUIET, RED, style};
+use crate::chrome;
 use crate::controls::{self, Controls, Request};
 use crate::engine::{self, Idle, LAYOUTS, Running};
 use crate::screen::{Action, Session};
 use crate::store::{Store, capture_file};
 use anyhow::{Context, Result, bail};
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, Frame, Pos2, Rect, ResizeDirection, RichText, Sense, Stroke, Ui, Vec2,
-    ViewportCommand, pos2, vec2,
+    self, Color32, CornerRadius, CursorIcon, Frame, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, ViewportCommand,
+    pos2, vec2,
 };
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -652,7 +653,7 @@ impl eframe::App for Window {
         let ctx = ui.ctx().clone();
         self.update(&ctx);
         let all = ctx.content_rect();
-        frame_controls(ui, all);
+        chrome::frame_controls(ui, all, false);
         let room = all.size() - vec2(2.0 * BEZEL + GAP + BAR.x, 2.0 * BEZEL);
         let pixels = self.screen.as_ref().map_or(self.shown, |t| t.resolution_vec2());
         self.shown = pixels * (room.x / pixels.x).min(room.y / pixels.y).max(0.01);
@@ -664,37 +665,6 @@ impl eframe::App for Window {
         self.outline(ui, all, body);
         self.take_dropped(&ctx);
         self.extended(&ctx);
-    }
-}
-
-/// Without a title bar the window itself moves with the frame and resizes at its edges.
-fn frame_controls(ui: &mut Ui, all: Rect) {
-    const EDGE: f32 = 5.0;
-    let r = ui.interact(all, ui.scope_id().with("move"), Sense::click_and_drag());
-    let Some(p) = r.interact_pointer_pos().or(r.hover_pos()) else { return };
-    let (w, e) = (p.x < all.left() + EDGE, p.x > all.right() - EDGE);
-    let (n, s) = (p.y < all.top() + EDGE, p.y > all.bottom() - EDGE);
-    let edge = match (n, s, w, e) {
-        (true, _, true, _) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest)),
-        (true, _, _, true) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast)),
-        (_, true, true, _) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest)),
-        (_, true, _, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast)),
-        (true, ..) => Some((ResizeDirection::North, CursorIcon::ResizeNorth)),
-        (_, true, ..) => Some((ResizeDirection::South, CursorIcon::ResizeSouth)),
-        (_, _, true, _) => Some((ResizeDirection::West, CursorIcon::ResizeWest)),
-        (_, _, _, true) => Some((ResizeDirection::East, CursorIcon::ResizeEast)),
-        _ => None,
-    };
-    if let Some((_, cursor)) = edge {
-        ui.ctx().set_cursor_icon(cursor);
-    }
-    match edge {
-        Some((d, _)) if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) => {
-            ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(d));
-        }
-        // Not at the press: the desktop then takes the mouse, and a button would never see its release.
-        None if r.drag_started() => ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag),
-        _ => {}
     }
 }
 

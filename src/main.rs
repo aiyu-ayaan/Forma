@@ -1,6 +1,7 @@
 mod android;
 mod app;
 mod catalog;
+mod chrome;
 mod cli;
 mod controls;
 mod download;

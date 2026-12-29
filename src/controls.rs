@@ -1,6 +1,7 @@
 //! The window "Extended controls" of a device: calls, messages, sensors and the like, as in the Android Emulator.
 
 use crate::app::{CARD, MINT, PANEL, QUIET, RED};
+use crate::chrome;
 use crate::engine::{self, Running};
 use crate::store::valid_name;
 use crate::tools::{Files, Logs, Ports};
@@ -150,12 +151,17 @@ impl Controls {
         if let Some(v) = self.answer.lock().unwrap().values.take() {
             self.values = v;
         }
+        let title = format!("Extended controls - {}", self.running.name);
         let window = ViewportBuilder::default()
-            .with_title(format!("Extended controls - {}", self.running.name))
+            .with_title(&title)
             .with_app_id(crate::APP)
+            .with_decorations(false)
             .with_inner_size([680.0, 500.0])
             .with_min_inner_size([520.0, 360.0]);
         ctx.show_viewport_immediate(ViewportId::from_hash_of("controls"), window, |ui, _| {
+            let maximized = ui.input(|i| i.viewport().maximized == Some(true));
+            chrome::frame_controls(ui, ui.ctx().content_rect(), maximized);
+            let bar_closed = chrome::titlebar(ui, None, &title, true);
             let mut request = Request::None;
             egui::Panel::left(Id::unique("pages")).resizable(false).exact_size(140.0).show(ui, |ui| {
                 ui.add_space(8.0);
@@ -192,7 +198,8 @@ impl Controls {
                     ui.label(RichText::new(&a.text).color(if a.failed { RED } else { MINT }));
                 }
             });
-            (!ui.input(|i| i.viewport().close_requested()), request)
+            chrome::window_border(ui.ctx(), maximized);
+            (!bar_closed && !ui.input(|i| i.viewport().close_requested()), request)
         })
     }
 

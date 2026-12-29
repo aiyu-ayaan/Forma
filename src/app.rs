@@ -2,6 +2,7 @@
 
 use crate::android::{self, Skills};
 use crate::catalog::{Catalog, Package};
+use crate::chrome;
 use crate::download::{self, Job, Jobs, Phase, human};
 use crate::engine::{self, Running};
 use crate::storage::Usage;
@@ -106,6 +107,7 @@ pub struct App {
     show_all: bool,
     dialog: Option<Dialog>,
     logo: egui::TextureHandle,
+    mark: egui::TextureHandle,
     photo: egui::TextureHandle,
     images_dir: String,
     devices_dir: String,
@@ -137,6 +139,7 @@ fn window(kept: Kept) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_app_id(APP)
+            .with_decorations(false)
             .with_inner_size([820.0, 560.0])
             .with_min_inner_size([560.0, 380.0])
             .with_icon(icon),
@@ -321,6 +324,7 @@ impl App {
             show_all: false,
             dialog: None,
             logo: picture("logo", include_bytes!("../assets/logo/kit/forma-horizontal-mono-5be7a9-1200.png")),
+            mark: picture("mark", include_bytes!("../assets/logo/kit/favicon-32.png")),
             photo: picture("photo", include_bytes!("../assets/developer.png")),
         };
         if !matches!(*app.shared.catalog.lock().unwrap(), Some(Ok(_))) {
@@ -1427,6 +1431,11 @@ fn progress(ui: &mut Ui, job: &Job) {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = self.ctx.clone();
+        let maximized = ctx.input(|i| i.viewport().maximized == Some(true));
+        chrome::frame_controls(ui, ctx.content_rect(), maximized);
+        chrome::titlebar(ui, Some(&self.mark), TITLE, true);
+
         egui::Panel::left("sidebar")
             .exact_size(148.0)
             .resizable(false)
@@ -1455,6 +1464,7 @@ impl eframe::App for App {
         });
         let ctx = self.ctx.clone();
         self.dialogs(&ctx);
+        chrome::window_border(&ctx, maximized);
         self.come_forward();
         self.ctx.output_mut(|o| {
             o.commands.retain(|c| match c {
