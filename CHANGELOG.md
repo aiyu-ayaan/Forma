@@ -1,3 +1,8 @@
+## v1.0.1 (2026-12-29)
+
+- !fix : custom Discord-style title bar and window controls (#19)
+- docs: update the Aiyu Store listing
+
 ## v1.0.0 (2026-12-27)
 
 The first release of Forma: Android devices in their own compact window, for people, scripts and AI agents.
