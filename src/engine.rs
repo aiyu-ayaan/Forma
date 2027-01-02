@@ -660,7 +660,7 @@ pub fn claim(store: &Store, name: &str) -> Result<(File, Option<Running>)> {
     if store.settings.copies {
         return Ok((turn, None));
     }
-    let devices = store.devices();
+    let (devices, began) = (store.devices(), Instant::now());
     loop {
         // Before the look at the devices, or one that starts in between would be missed.
         let starting = devices.iter().any(|d| d.name != name && is_starting(store, &d.name));
@@ -670,7 +670,8 @@ pub fn claim(store: &Store, name: &str) -> Result<(File, Option<Running>)> {
         all.retain(|r| !stop_began(&store.log_file(&r.name)));
         let same = all.iter().any(|r| r.name == name);
         let other = instead(all, name);
-        if free || same || other.is_some() {
+        // Whoever started it may still open its window. `apply_environment` takes minutes, so do not wait for its end.
+        if free || (same || other.is_some()) && began.elapsed() > Duration::from_secs(5) {
             return Ok((turn, other));
         }
         std::thread::sleep(Duration::from_millis(250));
