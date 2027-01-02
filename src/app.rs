@@ -995,7 +995,14 @@ impl App {
                     ui.label("at once");
                 });
             }
-            ui.label(quiet("Each copy takes about 5 GB of memory. AI agents cannot change this.").small());
+            ui.label(
+                quiet(if store.settings.copies {
+                    "Each copy takes about 5 GB of memory. AI agents may also run several devices at once."
+                } else {
+                    "AI agents use the device that already runs and start no second one. They cannot change this."
+                })
+                .small(),
+            );
         });
         if before != ours(&store.settings)
             && let Err(e) = store.save()

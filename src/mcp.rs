@@ -23,18 +23,24 @@ use tokio::sync::OnceCell;
 const INSTRUCTIONS: &str = "\
 Forma downloads Android system images and runs them as devices on this computer.
 
-Steps: list_images, download_image if none is installed, create_device, start_device, then work with the device, then \
-stop_device.
+Steps: list_devices first. If a device runs, the user or another agent opened it: work on that one, whatever its \
+name. If none runs, call start_device with a device of the list. Only if the list is empty: list_images, \
+download_image, create_device. At the end call stop_device, but only for a device that you started.
+
+One device at a time: while throwaway copies are off in the settings of the user, start_device gives you the device \
+that already runs, even if you ask for another one. The answer then says already_ran; use the name and the adb_serial \
+in it. Other projects may use the same device, so remove only your own apps and do not stop, reset or wipe it. Do not \
+start a second emulator in another way, such as the shell, adb or Android Studio.
 
 Ways to start a device (start_device):
-- mode headless, the default: no window. Best for tests and work on your own. All tools and adb work. \
-The computer stays silent unless the user chose otherwise in the settings.
-- mode window: the user sees the device and can use it at the same time. It also opens a window for a device that \
-runs headless. It needs a desktop session.
+- mode left out, the normal case: a window, so the user sees the device and can use it at the same time. Without a \
+desktop session it runs headless. A device that already runs stays as it is.
+- mode window: also opens a window for a device that runs headless.
+- mode headless: no window. Only if the user asked for it. All tools and adb work.
 - fresh_boot true: Android boots from the beginning. Otherwise it continues from the saved state within seconds.
 - save_state false: nothing is saved at the stop, so the next start boots from the beginning. Apps and files stay.
 - copy true: a throwaway copy, for tests that must start clean or run side by side. Its name, like phone~5556, is \
-in the answer. Nothing it does reaches the device. Prefer it whenever the result need not be kept.
+in the answer. Nothing it does reaches the device. Only if the user turned copies on.
 - layout phone, foldable, tablet or desktop: the screen size and density. set_layout changes it while the device runs, \
 so one device tests all of them.
 - wait_for_boot true: returns when Android is ready for apps.
@@ -55,9 +61,8 @@ If the user turned sleep on in Settings, a device that nobody uses for some minu
 copy pauses. list_devices shows it as asleep or paused. Every tool wakes it by itself and it continues where it was; \
 adb on your own does not, so call wait_for_element or read_screen first.
 
-Several devices can run at once. Each one uses about 5 GB of memory. After the start use adb with the returned \
-adb_serial, or the tools here. The same from a shell: \
-`forma list`, `forma start NAME --headless`, `forma stop NAME`; see `forma --help`.
+Each device uses about 5 GB of memory. Several can run at once only if the user turned copies on or started them. \
+After the start use adb with the returned adb_serial, or the tools here.
 
 Work with an app: read_screen lists the elements with their text, id and state, without a picture. tap_element and \
 wait_for_element find one by text, id or description and wait for it, so no pause and no guessed coordinates are \
@@ -657,13 +662,16 @@ impl Server {
         text(result)
     }
 
-    /// Create a device from an installed image. It can switch between phone, foldable, tablet and desktop.
+    /// Create a device from an installed image. Only if list_devices shows none, or if the user asks for a new one: a
+    /// project does not need its own device. It can switch between phone, foldable, tablet and desktop.
     #[tool]
     async fn create_device(&self, Parameters(p): Parameters<CreateDevice>) -> Result<String, String> {
         text((|| Ok(json!({"created": Store::open()?.create_device(&p.name, &p.image)?.name})))())
     }
 
-    /// Start a device, headless or with a window. Without wait_for_boot it returns when the engine answers; ask
+    /// Get a device to work on. If one runs already and the user has not turned throwaway copies on, this returns that one
+    /// with already_ran, even if you ask for another; use the name in the answer. Otherwise it starts the device, with a
+    /// window unless you ask for headless. Without wait_for_boot it returns when the engine answers; ask
     /// list_devices until booted is true. On a device that already runs, mode window opens its window; the boot
     /// options need a stopped device.
     #[tool]
@@ -705,7 +713,7 @@ impl Server {
         )
     }
 
-    /// Stop a running device. Its state is saved, unless the user turned that off in Forma.
+    /// Stop a running device. Only one that you started, unless the user asks for it. Its state is saved, unless the user turned that off in Forma.
     #[tool]
     async fn stop_device(&self, Parameters(p): Parameters<Name>) -> Result<String, String> {
         text(

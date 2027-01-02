@@ -379,11 +379,13 @@ Forma finds devices in its own folder at every start. `forma scan FOLDER`, or Sc
 
 If the client does not find `forma`, use the full path that Settings shows.
 
+While **Throwaway copies** are off in Settings, AI agents use one device at a time. `start_device` then gives an agent the device that already runs, no matter who started it or which one the agent asked for, and several projects share it. Turn copies on if agents may run several devices at once.
+
 `start_device` tells an agent how it can run a device:
 
 | Parameter | Values |
 | --- | --- |
-| `mode` | `headless` (default), or `window` so that you can watch. `window` also opens a window for a headless device |
+| `mode` | Left out: with a window if there is a desktop, and a device that already runs stays as it is. `window` also opens a window for a headless device, `headless` starts without one |
 | `copy` | `true` starts a throwaway copy; `snapshot` chooses where it begins |
 | `fresh_boot` | `true` boots Android from the beginning instead of the saved state |
 | `save_state` | `false` saves nothing when the device stops |
