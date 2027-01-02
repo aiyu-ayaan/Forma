@@ -1,3 +1,12 @@
+## v1.0.2 (2027-01-02)
+
+- !fix : AI agents use the device that already runs, in a window (#23)
+- fix: wait until the window of another agent is open before sharing its device (#23)
+- docs: tell AI agents to use the device that runs, and explain it in Settings and the README (#23)
+- fix: start devices of AI agents with a window by default (#23)
+- fix: give AI agents the device that already runs while copies are off (#23)
+- fix: start a device again instead of returning the engine that is still stopping (#23)
+
 ## v1.0.1 (2026-12-29)
 
 - !fix : custom Discord-style title bar and window controls (#19)
