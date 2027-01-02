@@ -94,11 +94,8 @@ fn start(p: &StartDevice) -> Result<(Running, bool)> {
         options.push("-no-snapshot-load".into());
     }
     store.settings.save_state = p.save_state.unwrap_or(store.settings.save_state);
-    if matches!(p.mode, Mode::Headless) || window::is_open(&store, name) {
+    if !wants_window(p.mode, runs.is_some(), engine::has_screen())? || window::is_open(&store, name) {
         return Ok((engine::start(&store, name, true, &options)?, runs.is_some()));
-    }
-    if !engine::has_screen() {
-        bail!("There is no desktop session for a window. Use mode headless");
     }
     // The device starts here, with its options, and the window then connects to it.
     let running = engine::start(&store, name, false, &options)?;
@@ -116,10 +113,7 @@ fn start_copy(store: &Store, p: &StartDevice) -> Result<Running> {
              start_device without copy: it gives you the device that already runs, or starts this one"
         );
     }
-    let window = matches!(p.mode, Mode::Window);
-    if window && !engine::has_screen() {
-        bail!("There is no desktop session for a window. Use mode headless");
-    }
+    let window = wants_window(p.mode, false, engine::has_screen())?;
     let mut options: Vec<String> = p.fresh_boot.then(|| "-no-snapshot-load".into()).into_iter().collect();
     options.extend(p.snapshot.iter().flat_map(|name| ["-snapshot".into(), name.clone()]));
     engine::check_snapshot(store, &p.device, &options)?;
@@ -224,22 +218,31 @@ struct CreateDevice {
     image: String,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
-    /// No window. The device works the same for every tool here and for adb.
-    #[default]
-    Headless,
     /// A window on the desktop, so the user can watch and touch the device too.
     Window,
+    /// No window. Only if the user asked for it. The device works the same for every tool here and for adb.
+    Headless,
+}
+
+/// Whether to open a window. Without a mode a device that runs stays as the user has it.
+fn wants_window(mode: Option<Mode>, runs: bool, screen: bool) -> Result<bool> {
+    match mode {
+        Some(Mode::Window) if !screen => bail!("There is no desktop session for a window. Use mode headless"),
+        Some(Mode::Window) => Ok(true),
+        Some(Mode::Headless) => Ok(false),
+        None => Ok(screen && !runs),
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct StartDevice {
     device: String,
-    /// headless (default) or window.
-    #[serde(default)]
-    mode: Mode,
+    /// window or headless. Leave it out: a device then starts with a window if there is a desktop, and one that runs
+    /// stays as it is.
+    mode: Option<Mode>,
     /// Boot Android from the beginning instead of continuing from the saved state. Apps and files stay.
     #[serde(default)]
     fresh_boot: bool,
@@ -419,20 +422,18 @@ struct Apply {
     /// Start this many throwaway copies of the finished device, instead of the device itself. Each needs
     /// about 5 GB of memory.
     copies: Option<usize>,
-    /// headless (default) or window.
-    #[serde(default)]
-    mode: Mode,
+    /// window or headless. Leave it out: a device then starts with a window if there is a desktop, and one that runs
+    /// stays as it is.
+    mode: Option<Mode>,
 }
 
 fn apply(p: &Apply) -> Result<serde_json::Value> {
     if p.copies == Some(0) {
         bail!("copies starts at 1. Leave it out for the device itself");
     }
-    let headless = matches!(p.mode, Mode::Headless);
-    if !headless && !engine::has_screen() {
-        bail!("There is no desktop session for a window. Use mode headless");
-    }
     let (spec, store) = (p.environment.open()?, Store::open()?);
+    let runs = p.copies.is_none() && engine::find(&store, &spec.name).is_ok();
+    let headless = !wants_window(p.mode, runs, engine::has_screen())?;
     if store.installed_revision(&spec.image).is_none() {
         // A download takes longer than most clients wait.
         bail!(
@@ -965,6 +966,18 @@ fn is_log_filter(word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{Mode, wants_window};
+
+    #[test]
+    fn a_window_is_the_default_on_a_desktop() {
+        assert!(wants_window(None, false, true).unwrap());
+        assert!(!wants_window(None, false, false).unwrap(), "a server has no desktop");
+        assert!(!wants_window(None, true, true).unwrap(), "a device that runs stays as it is");
+        assert!(!wants_window(Some(Mode::Headless), false, true).unwrap());
+        assert!(wants_window(Some(Mode::Window), true, true).unwrap());
+        assert!(wants_window(Some(Mode::Window), false, false).is_err());
+    }
+
     #[test]
     fn log_filter_takes_only_tags() {
         assert!("MyApp:D *:S com.example.app:V".split(' ').all(super::is_log_filter));
