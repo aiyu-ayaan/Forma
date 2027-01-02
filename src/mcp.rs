@@ -71,38 +71,50 @@ analysis, Crashlytics, building a project. Use the tools of Forma for devices, s
 
 Deleting a device always needs a click by the user in Forma. Stop only the devices that you started.";
 
-fn start(p: &StartDevice) -> Result<Running> {
+/// Also returns whether the device ran before.
+fn start(p: &StartDevice) -> Result<(Running, bool)> {
     let mut store = Store::open()?;
     if p.copy {
-        return start_copy(&store, p);
+        return Ok((start_copy(&store, p)?, false));
     }
     if p.snapshot.is_some() {
         bail!("snapshot is for copy. On a running device use the tool snapshot with action load");
     }
-    let runs = engine::find(&store, &p.device);
-    if runs.is_ok() && (p.fresh_boot || p.save_state.is_some()) {
-        bail!("{} already runs. fresh_boot and save_state count only at the start, so stop it first", p.device);
+    let (_turn, other) = engine::claim(&store, &p.device)?;
+    let runs = other.or_else(|| engine::find(&store, &p.device).ok());
+    if let Some(r) = runs.as_ref().filter(|_| p.fresh_boot || p.save_state.is_some()) {
+        bail!(
+            "{} already runs. fresh_boot and save_state count only at the start, so leave them out to use it",
+            r.name
+        );
     }
+    let name = runs.as_ref().map_or(&p.device, |r| &r.name);
     let mut options: Vec<String> = Vec::new();
     if p.fresh_boot {
         options.push("-no-snapshot-load".into());
     }
     store.settings.save_state = p.save_state.unwrap_or(store.settings.save_state);
-    if matches!(p.mode, Mode::Headless) || window::is_open(&store, &p.device) {
-        return engine::start(&store, &p.device, true, &options);
+    if matches!(p.mode, Mode::Headless) || window::is_open(&store, name) {
+        return Ok((engine::start(&store, name, true, &options)?, runs.is_some()));
     }
     if !engine::has_screen() {
         bail!("There is no desktop session for a window. Use mode headless");
     }
     // The device starts here, with its options, and the window then connects to it.
-    let running = engine::start(&store, &p.device, false, &options)?;
+    let running = engine::start(&store, name, false, &options)?;
     window::show(&running)?;
-    Ok(running)
+    Ok((running, runs.is_some()))
 }
 
 fn start_copy(store: &Store, p: &StartDevice) -> Result<Running> {
     if p.save_state == Some(true) {
         bail!("A copy never saves its state");
+    }
+    if !store.settings.copies {
+        bail!(
+            "Throwaway copies are turned off. Only the user can turn them on, in Forma under Settings. Call \
+             start_device without copy: it gives you the device that already runs, or starts this one"
+        );
     }
     let window = matches!(p.mode, Mode::Window);
     if window && !engine::has_screen() {
@@ -428,6 +440,18 @@ fn apply(p: &Apply) -> Result<serde_json::Value> {
             spec.image
         );
     }
+    // A file declares its own device, so another one cannot take its place.
+    let _turn = match p.copies {
+        None => match engine::claim(&store, &spec.name)? {
+            (_, Some(other)) => bail!(
+                "{0} already runs, and while throwaway copies are turned off AI agents use only one device at a time. \
+                 Use {0}, or ask the user to stop it or to turn copies on, in Forma under Settings",
+                other.name
+            ),
+            (turn, None) => Some(turn),
+        },
+        Some(_) => None,
+    };
     let done = Mutex::new(Vec::new());
     let started = spec.run(&store, p.copies, headless, &|line| done.lock().unwrap().push(line.to_string()));
     let done = done.into_inner()?;
@@ -466,7 +490,18 @@ impl Server {
     ) -> Result<T> {
         self.touch(device);
         let name = device.to_string();
-        let result = tokio::task::spawn_blocking(move || work(&engine::awake(&Store::open()?, &name, true)?)).await?;
+        let result = tokio::task::spawn_blocking(move || {
+            let store = Store::open()?;
+            // To wake a device is to start it.
+            let _turn = match engine::asleep(&store, &name).then(|| engine::claim(&store, &name)).transpose()? {
+                Some((_, Some(other))) => {
+                    bail!("{name} sleeps, and {0} runs now. Use {0} instead", other.name)
+                }
+                turn => turn,
+            };
+            work(&engine::awake(&store, &name, true)?)
+        })
+        .await?;
         self.touch(device);
         result
     }
@@ -636,15 +671,24 @@ impl Server {
             async {
                 let layout = p.layout.as_deref().map(engine::layout_number).transpose()?;
                 let wait = p.wait_for_boot || layout.is_some();
-                let store = Store::open()?;
-                let ran = engine::find(&store, &p.device).is_ok() && !p.copy;
-                let r = tokio::task::spawn_blocking(move || start(&p)).await??;
+                let asked = p.device.clone();
+                let (r, ran) = tokio::task::spawn_blocking(move || start(&p)).await??;
+                let ours = self.used.lock().unwrap().contains_key(&r.name);
                 if !ran {
                     self.used.lock().unwrap().insert(r.name.clone(), Instant::now());
                 }
                 let open = window::is_open(&Store::open()?, &r.name);
                 let mut answer = json!({"started": r.name, "adb_serial": r.serial, "booted": false,
                     "mode": if open { "window" } else { "headless" }});
+                if ran && !ours {
+                    answer["already_ran"] = json!(true);
+                    let instead =
+                        if r.name == asked { String::new() } else { format!(", so use it instead of {asked}") };
+                    answer["note"] = json!(format!(
+                        "{} already ran{instead}. The user or another agent may need it: do not stop it",
+                        r.name
+                    ));
+                }
                 if wait {
                     let device = r.clone();
                     tokio::task::spawn_blocking(move || engine::wait_for_boot(&device)).await??;

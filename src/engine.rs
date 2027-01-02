@@ -653,6 +653,43 @@ fn start_lock(store: &Store, name: &str) -> PathBuf {
     store.avd_home().join(format!("{name}.start"))
 }
 
+/// Decides which device an AI agent gets when it asks for `name`. While copies are off it is the one that runs already,
+/// if any. Keep the file until the device runs, so that two agents never start two devices at the same moment.
+pub fn claim(store: &Store, name: &str) -> Result<(File, Option<Running>)> {
+    let turn = File::create(store.avd_home().join("agents.lock"))?;
+    if store.settings.copies {
+        return Ok((turn, None));
+    }
+    let devices = store.devices();
+    loop {
+        // Before the look at the devices, or one that starts in between would be missed.
+        let starting = devices.iter().any(|d| d.name != name && is_starting(store, &d.name));
+        let free = turn.try_lock().is_ok() && !starting;
+        let mut all = running(&devices);
+        // One that stops is no use to anybody.
+        all.retain(|r| !stop_began(&store.log_file(&r.name)));
+        let same = all.iter().any(|r| r.name == name);
+        let other = instead(all, name);
+        if free || same || other.is_some() {
+            return Ok((turn, other));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The running device to use in place of `name`; nothing if `name` itself runs or no device does.
+fn instead(running: Vec<Running>, name: &str) -> Option<Running> {
+    if running.iter().any(|r| r.name == name) {
+        return None;
+    }
+    running.into_iter().min_by(|a, b| a.serial.cmp(&b.serial))
+}
+
+fn is_starting(store: &Store, name: &str) -> bool {
+    let lock = File::open(start_lock(store, name));
+    lock.is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+}
+
 /// Keeps a device from starting as long as the result lives. Fails while it starts or runs.
 pub fn hold(store: &Store, name: &str) -> Result<File> {
     let lock = File::create(start_lock(store, name))?;
@@ -1225,6 +1262,45 @@ mod tests {
         assert!(memory_fits(Some(5296), 4096, 1).is_ok() && memory_fits(Some(5295), 4096, 1).is_err());
         assert!(memory_fits(Some(10000), 4096, 2).is_err() && memory_fits(None, 4096, 9).is_ok());
         assert!(!cfg!(any(windows, target_os = "linux")) || free_memory().is_some_and(|m| m > 0));
+    }
+
+    #[test]
+    fn an_agent_gets_the_device_that_runs() {
+        let device = |name: &str, port: u16| Running {
+            name: name.into(),
+            serial: format!("emulator-{port}"),
+            pid: 1,
+            grpc_port: 1,
+            token: String::new(),
+            dir: PathBuf::new(),
+            begin: String::new(),
+            saves: true,
+        };
+        let both = || vec![device("two", 5556), device("one", 5554)];
+        assert_eq!(instead(both(), "three").unwrap().name, "one");
+        assert_eq!(instead(both(), "two"), None, "it runs itself");
+        assert_eq!(instead(vec![], "one"), None);
+    }
+
+    #[test]
+    fn agents_start_one_device_after_the_other() {
+        let (mut store, root) = crate::store::tests::store("claim");
+        fs::create_dir_all(store.avd_home()).unwrap();
+        fs::write(store.avd_home().join("two.ini"), "path=/x\nforma.image=a").unwrap();
+        let first = claim(&store, "one").unwrap();
+        let (done, answer) = std::sync::mpsc::channel();
+        let second = store.clone();
+        std::thread::spawn(move || done.send(claim(&second, "two").is_ok()));
+        assert!(answer.recv_timeout(Duration::from_millis(600)).is_err(), "the second agent waits");
+        drop(first);
+        assert!(answer.recv_timeout(Duration::from_secs(5)).unwrap());
+        let start = File::create(start_lock(&store, "two")).unwrap();
+        start.lock().unwrap();
+        assert!(is_starting(&store, "two") && !is_starting(&store, "one"));
+        drop(start);
+        store.settings.copies = true;
+        let _both = (claim(&store, "one").unwrap(), claim(&store, "two").unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
