@@ -699,8 +699,8 @@ pub fn start(store: &Store, name: &str, headless: bool, options: &[String]) -> R
     let lock = File::create(start_lock(store, base))?;
     lock.lock().context("Cannot lock the device")?;
     if let Ok(r) = find(store, name) {
-        // One that goes to sleep may still be saving.
-        if !(asleep(store, name) && stop_began(&store.log_file(name))) {
+        // One that stops may still be saving.
+        if !stop_began(&store.log_file(name)) {
             wake(&r)?;
             return Ok(r);
         }
